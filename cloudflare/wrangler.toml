@@ -1,0 +1,7 @@
+name = "soulslights-api"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[kv_namespaces]]
+binding = "SOULSLIGHTS_KV"
+id = "ee89febed8de45b1a97ee47585e5c7a8"
