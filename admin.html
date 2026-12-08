@@ -8,7 +8,7 @@
     :root { --bg:#07060d; --card:rgba(20,17,34,.82); --rim:rgba(216,180,254,.2); --acc:#a855f7; --text:#f8fafc; --muted:#94a3b8; }
     * { box-sizing:border-box; }
     body { margin:0; background:radial-gradient(circle at 18% 12%, rgba(124,58,237,.18), transparent 42%), var(--bg); color:var(--text); font-family:'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; min-height:100vh; }
-    .wrap { max-width:1180px; margin:0 auto; padding:28px 20px 60px; }
+    .wrap { max-width:100%; margin:0; padding:22px 28px 28px; }
     .top { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; margin-bottom:24px; }
     .brand { font-size:20px; font-weight:800; letter-spacing:-.02em; display:flex; align-items:center; gap:10px; }
     .badge { font-size:11px; padding:4px 10px; border-radius:999px; background:rgba(168,85,247,.18); border:1px solid rgba(192,132,252,.4); color:#e9d5ff; }
@@ -40,6 +40,7 @@
     .p-free { background:rgba(16,185,129,.18); color:#6ee7b7; }
     .p-master { background:rgba(245,158,11,.22); color:#fde68a; }
     .p-rev { background:rgba(239,68,68,.2); color:#fca5a5; }
+    .scroll { max-height:calc(100vh - 210px) !important; overflow:auto; }
     .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:18px; }
     @media (max-width: 860px) { .grid2 { grid-template-columns:1fr; } }
     .scroll { max-height:360px; overflow:auto; }
