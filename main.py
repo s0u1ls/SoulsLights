@@ -227,16 +227,6 @@ def main():
     try:
         config_mgr = ConfigManager()
 
-        from ui.onboarding_window import OnboardingWindow
-        profile = config_mgr.config.get("user_profile") or {}
-        if not str(profile.get("name", "")).strip() or not str(profile.get("instagram", "")).strip():
-            log("First launch; showing name & Instagram onboarding.")
-            ob_win = OnboardingWindow(config_mgr)
-            ob_win.mainloop()
-            if not ob_win.completed:
-                log("Onboarding cancelled by user; exiting.")
-                return
-
         pref = config_mgr.config.get("lyrics", {}).get("player_preference", "Music Apps First")
         media_mon = MediaMonitor(player_preference=pref, config_manager=config_mgr)
         engine_ctrl = EngineController(config_mgr, media_mon)
