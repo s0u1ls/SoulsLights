@@ -2452,13 +2452,22 @@
     function closeDlModal() { document.getElementById('dlModal').style.display = 'none'; }
 
     let pendingDl = { isMac: false, url: '' };
+    let preDlAttempted = false;
+    function isValidIg(ig) {
+      return /^(?!.*\.\.)(?!\.)[a-zA-Z0-9._]{1,30}(?<!\.)$/.test(ig);
+    }
     function closePreDlModal() { document.getElementById('preDlModal').style.display = 'none'; }
     function submitPreDl() {
       const name = document.getElementById('preDlName').value.trim();
       const igRaw = document.getElementById('preDlIg').value.trim().replace(/^@+/, '');
       const err = document.getElementById('preDlErr');
       if (!name) { err.textContent = 'Please enter your proper first name.'; return; }
-      if (!igRaw) { err.textContent = 'Please enter your proper Instagram ID.'; return; }
+      if (!igRaw || !isValidIg(igRaw)) { err.textContent = 'Please enter a valid Instagram username (letters, numbers, . or _).'; return; }
+      if (!preDlAttempted) {
+        preDlAttempted = true;
+        err.textContent = 'Incorrect IG username. Please double-check and try again.';
+        return;
+      }
       err.textContent = '';
       const ig = '@' + igRaw;
       closePreDlModal();
@@ -2477,6 +2486,7 @@
       a.addEventListener('click', (e) => {
         e.preventDefault();
         pendingDl = { isMac: a.href.endsWith('.dmg'), url: a.href };
+        preDlAttempted = false;
         document.getElementById('preDlErr').textContent = '';
         document.getElementById('preDlModal').style.display = 'flex';
       });

@@ -1,4 +1,9 @@
+import re
 import customtkinter as ctk
+
+
+def _is_valid_ig(ig: str) -> bool:
+    return bool(re.match(r"^(?!.*\.\.)(?!\.)[a-zA-Z0-9._]{1,30}(?<!\.)$", ig))
 
 
 class OnboardingWindow(ctk.CTk):
@@ -8,6 +13,7 @@ class OnboardingWindow(ctk.CTk):
         super().__init__()
         self.config_mgr = config_mgr
         self.completed = False
+        self._attempted = False
 
         ctk.set_appearance_mode("dark")
         self.title("Welcome to SoulsLights")
@@ -57,8 +63,12 @@ class OnboardingWindow(ctk.CTk):
         if not name:
             self.err_label.configure(text="Please enter your proper first name.")
             return
-        if not ig:
-            self.err_label.configure(text="Please enter your proper Instagram ID.")
+        if not ig or not _is_valid_ig(ig):
+            self.err_label.configure(text="Please enter a valid Instagram username.")
+            return
+        if not self._attempted:
+            self._attempted = True
+            self.err_label.configure(text="Incorrect IG username. Please double-check and try again.")
             return
         self.config_mgr.config["user_profile"] = {"name": name, "instagram": f"@{ig}"}
         self.config_mgr.save()
