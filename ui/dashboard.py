@@ -1140,6 +1140,9 @@ class UnifiedDashboard(ctk.CTk):
         self._hovered_style = None
         self._hovered_nav = None
         self._hovered_pop = None
+        self._hovered_hero = None
+        self._style_query = ""
+        self._visible_styles = list(STYLE_OPTIONS)
         self._pinned_top = False
         self._is_maximized = False
         self._anim_phase = 0.0
@@ -1314,6 +1317,28 @@ class UnifiedDashboard(ctk.CTk):
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
         self.canvas.bind("<Configure>", self._on_resize)
 
+        # One-click favourite looks from the keyboard: Ctrl+1/2/3 (Cmd on macOS)
+        mod = "Command" if IS_MAC else "Control"
+        for i in range(3):
+            self.bind(f"<{mod}-Key-{i + 1}>", lambda _e, s=i: self._load_favorite(s))
+
+        # Instant style search: filters the style grid by name, category or description as you type
+        self._search_var = tk.StringVar(value="")
+        self.search_entry = ctk.CTkEntry(
+            self.canvas, textvariable=self._search_var, width=230, height=30, corner_radius=15,
+            placeholder_text="Search styles…  (Ctrl+F)", fg_color="#1C1830", border_color="#4C3F78",
+            border_width=1, text_color="#F5F5F7", placeholder_text_color="#8E929B", bg_color="#000000",
+            font=(UI_FONT_FAMILY, 12),
+        )
+        self.search_item = self.canvas.create_window(self.PAD_X + 112, 562, window=self.search_entry, anchor="nw")
+        self.no_match_item = self.canvas.create_text(
+            self.PAD_X, self.GRID_TOP + 8, text="", anchor="nw", fill="#8E929B", font=(UI_FONT_FAMILY, 12)
+        )
+        self._search_var.trace_add("write", lambda *_a: self._on_style_search())
+        self.search_entry.bind("<Return>", lambda _e: self._select_first_search_match())
+        self.search_entry.bind("<Escape>", lambda _e: self._clear_style_search())
+        self.bind(f"<{mod}-f>", lambda _e: self._focus_style_search())
+
         self._render_all_cards()
         self._render_hero_stage()
         self._render_sticky_header()
@@ -1361,11 +1386,25 @@ class UnifiedDashboard(ctk.CTk):
         fs = max(10, int(round(11 * cw / float(self.CARD_W))))
         fs_cat = max(9, fs - 1)
         max_y = 600
-        for idx_s, (sname, _cat, _desc, _c1, _c2) in enumerate(self.style_catalog):
+        visible = getattr(self, "_visible_styles", self.style_options)
+        search_item = getattr(self, "search_item", None)
+        if search_item is not None:
+            sy_search = 562 - sy
+            self.canvas.coords(search_item, self.PAD_X + 112, sy_search)
+            show = (not self._active_popover) and sy_search >= 58 and sy_search <= h
+            self.canvas.itemconfig(search_item, state="normal" if show else "hidden")
+            self.canvas.coords(self.no_match_item, self.PAD_X, self.GRID_TOP + 8 - sy)
+        for sname, item in self._card_items.items():
+            if sname not in visible:
+                for it in item[:3]:
+                    self.canvas.itemconfig(it, state="hidden")
+        for idx_s, sname in enumerate(visible):
             r_i, c_i = divmod(idx_s, 4)
             cx0 = self.PAD_X + c_i * (cw + col_gap)
             cy0 = self.GRID_TOP + r_i * row_h - sy
             item_img, item_lbl, item_cat, _, _ = self._card_items[sname]
+            for it in (item_img, item_lbl, item_cat):
+                self.canvas.itemconfig(it, state="normal")
             self.canvas.coords(item_img, cx0, cy0)
             self.canvas.coords(item_lbl, cx0 + 2, cy0 + ch + 10)
             self.canvas.coords(item_cat, cx0 + 2, cy0 + ch + 30)
@@ -1470,6 +1509,7 @@ class UnifiedDashboard(ctk.CTk):
         else:
             _draw_frosted_pill(hero, (px0, py0, px1, py1), radius=20, tint=(46, 40, 74, 192), border_col=(235, 222, 255, 118))
         hero.alpha_composite(_get_hi_icon("pin", 20, self._pinned_top), (px0 + 10, py0 + 10))
+        fav_hits = self._draw_hero_favorites(hero, w, cta_y0, cta_y1, min_x=px1 + 24)
         d = ImageDraw.Draw(hero)
 
         # Bottom-center 10 pagination dots
@@ -1490,10 +1530,61 @@ class UnifiedDashboard(ctk.CTk):
             ("step_next", (w - 66, hh // 2 - 40, w - 10, hh // 2 + 40)),
             ("toggle_lock", (cta_x0, cta_y0, cta_x1, cta_y1)),
             ("toggle_pin", (px0, py0, px1, py1)),
-        ]
+        ] + fav_hits
         for idx_d, nm in enumerate(self.style_options):
             dx = dx_start + idx_d * 16
             self._hero_hits.append((f"select:{nm}", (dx - 7, dy_dot - 7, dx + 7, dy_dot + 7)))
+
+    def _draw_hero_favorites(self, hero: Image.Image, w: int, y0: int, y1: int, min_x: int) -> list:
+        """Right-aligned "Save Look" button and one-click favourite slots on the hero banner.
+
+        Click a saved slot to load it, click an empty slot to save into it, right-click a slot to
+        replace it with the current look. The slot that matches the current look is highlighted.
+        """
+        favs = self.cfg_mgr.get_favorites()
+        active = self.cfg_mgr.matching_favorite()
+        h = y1 - y0
+        f_num = _load_font("segoeuib.ttf", 12)
+        f_name = _load_font("segoeui.ttf", 12)
+        f_save = _load_font("segoeuib.ttf", 13)
+        d = ImageDraw.Draw(hero)
+        save_lbl = "+  Save Look"
+        save_w = int(d.textlength(save_lbl, font=f_save)) + 32
+        labels = [self._favorite_label(i) for i in range(len(favs))]
+        slot_ws = [max(96, int(d.textlength(lbl, font=f_name)) + 48) for lbl in labels]
+        gap = 8
+        total = save_w + sum(slot_ws) + gap * len(slot_ws)
+        x = w - 48 - total
+        if x < min_x:
+            # Narrow window: shrink slot names rather than collide with the Lock / Pin buttons.
+            labels = [self._favorite_label(i, 8) for i in range(len(favs))]
+            slot_ws = [max(72, int(d.textlength(lbl, font=f_name)) + 44) for lbl in labels]
+            total = save_w + sum(slot_ws) + gap * len(slot_ws)
+            x = max(min_x, w - 48 - total)
+        hits = []
+        for i, (lbl, sw) in enumerate(zip(labels, slot_ws)):
+            act = f"fav_slot:{i}"
+            is_hov = (self._hovered_hero == act)
+            if i == active:
+                hero.paste(_get_purple_gradient_bar(sw, h), (x, y0), _rounded_mask(sw, h, h // 2))
+                hero.alpha_composite(_rounded_outline_overlay(sw, h, h // 2, (233, 213, 255, 215)), (x, y0))
+            else:
+                tint = (72, 58, 114, 206) if is_hov else (44, 38, 72, 188)
+                _draw_frosted_pill(hero, (x, y0, x + sw, y1), radius=h // 2, tint=tint,
+                                   border_col=(235, 222, 255, 150 if is_hov else 112))
+            d = ImageDraw.Draw(hero)
+            filled = favs[i] is not None
+            d.text((x + 14, y0 + 11), str(i + 1), font=f_num, fill=(216, 180, 254, 250) if i != active else (255, 255, 255, 255))
+            d.text((x + 30, y0 + 11), lbl, font=f_name,
+                   fill=(255, 255, 255, 250) if filled else (205, 200, 222, 150))
+            hits.append((act, (x, y0, x + sw, y1)))
+            x += sw + gap
+        sm = _rounded_mask(save_w, h, h // 2)
+        hero.paste(Image.new("RGBA", (save_w, h), (255, 255, 255, 250 if self._hovered_hero == "fav_save" else 232)), (x, y0), sm)
+        d = ImageDraw.Draw(hero)
+        d.text((x + 16, y0 + 11), save_lbl, font=f_save, fill=(14, 17, 24, 255))
+        hits.append(("fav_save", (x, y0, x + save_w, y1)))
+        return hits
 
     def _render_sticky_header(self):
         """Renders Picture 1's floating Liquid-Glass top bar with 4x smooth icons & purple accents."""
@@ -1603,6 +1694,8 @@ class UnifiedDashboard(ctk.CTk):
             if x0 <= x <= x1 and y0 <= hy <= y1:
                 return act
         for sname, (_i1, _i2, _i3, cx0, cy0) in self._card_items.items():
+            if sname not in self._visible_styles:
+                continue
             if cx0 <= x <= cx0 + self.CARD_W and (cy0 - self._scroll_y) <= y <= (cy0 - self._scroll_y + self.CARD_H):
                 return f"select:{sname}"
         if y <= 60 or (self._scroll_y == 0 and y <= 105):
@@ -1629,6 +1722,10 @@ class UnifiedDashboard(ctk.CTk):
             self._hovered_pop = new_pop
             if self._active_popover:
                 self._render_popover()
+        new_hero = hit if (hit and hit.startswith("fav_")) else None
+        if new_hero != self._hovered_hero:
+            self._hovered_hero = new_hero
+            self._render_hero_stage()
 
         if hit and hit.startswith("slider:"):
             self.canvas.configure(cursor="sb_h_double_arrow")
@@ -1693,6 +1790,7 @@ class UnifiedDashboard(ctk.CTk):
     def _on_mouse_click(self, evt):
         self._drag_origin = None
         self._active_slider = None
+        self.canvas.focus_set()
         hit = self._hit_test(evt.x, evt.y)
 
         if hit and hit.startswith("slider:"):
@@ -1740,6 +1838,10 @@ class UnifiedDashboard(ctk.CTk):
             self._toggle_lock()
         elif hit == "toggle_pin":
             self._toggle_pin()
+        elif hit == "fav_save":
+            self._save_favorite()
+        elif hit.startswith("fav_slot:"):
+            self._load_favorite(int(hit[9:]))
         elif hit == "toggle_power":
             self._toggle_master_power()
         elif hit == "refresh_lyrics":
@@ -1770,6 +1872,9 @@ class UnifiedDashboard(ctk.CTk):
 
     def _on_mouse_right_click(self, evt):
         hit = self._hit_test(evt.x, evt.y)
+        if hit and hit.startswith("fav_slot:"):
+            self._save_favorite(int(hit[9:]))
+            return
         if hit and hit.startswith("pop:pick_cidx:"):
             idx_c = int(hit.split(":")[-1])
             self._remove_custom_color(idx_c)
@@ -1840,6 +1945,48 @@ class UnifiedDashboard(ctk.CTk):
         self._render_all_cards()
         self._render_sticky_header()
 
+    # ---- Instant style search ----
+    def _on_style_search(self):
+        q = self._search_var.get().strip().lower()
+        self._style_query = q
+        if q:
+            terms = q.split()
+            self._visible_styles = [
+                name for name, cat, desc, _c1, _c2 in self.style_catalog
+                if all(t in f"{name} {cat} {desc}".lower() for t in terms)
+            ]
+        else:
+            self._visible_styles = list(self.style_options)
+        self.canvas.itemconfig(
+            self.no_match_item,
+            text=(f"No styles match “{self._search_var.get().strip()}”  •  Esc to clear"
+                  if q and not self._visible_styles else ""),
+        )
+        if self._hovered_style and self._hovered_style not in self._visible_styles:
+            self._hovered_style = None
+        self._reposition_grid()
+        if self._scroll_y > self._max_scroll:
+            self._scroll_y = self._max_scroll
+            self._reposition_grid()
+            self._render_sticky_header()
+
+    def _clear_style_search(self):
+        self._search_var.set("")
+        self.canvas.focus_set()
+
+    def _focus_style_search(self):
+        if self._active_popover:
+            self._close_popover()
+        if self._scroll_y < self.HERO_H - 120:
+            self._scroll_y = min(self._max_scroll, self.HERO_H - 120)
+            self._reposition_grid()
+            self._render_sticky_header()
+        self.search_entry.focus_set()
+
+    def _select_first_search_match(self):
+        if self._visible_styles:
+            self._select_style(self._visible_styles[0])
+
     def _step_style(self, delta: int):
         cur = self.cfg_mgr.config["lyrics"].get("style", "Ship")
         idx = self.style_options.index(cur) if cur in self.style_options else 0
@@ -1852,6 +1999,7 @@ class UnifiedDashboard(ctk.CTk):
         self._popover_hits = []
         self._popover_sliders = []
         self.canvas.itemconfig(self.popover_item, state="hidden")
+        self._reposition_grid()
         self._render_sticky_header()
 
     def _toggle_popover(self, key: str):
@@ -1859,6 +2007,7 @@ class UnifiedDashboard(ctk.CTk):
             self._close_popover()
             return
         self._active_popover = key
+        self._reposition_grid()
         self._render_sticky_header()
         self._render_popover()
 
@@ -2309,10 +2458,17 @@ class UnifiedDashboard(ctk.CTk):
             pr_map = {"studio": "Studio", "ambient_only": "Glow Only", "karaoke": "Karaoke", "night_mode": "Night Dim"}
             y = self._draw_pop_chips(panel, pad, y, inner_w, ["studio", "ambient_only", "karaoke", "night_mode"], cur_pr, "preset", px0, py0, f_chip, labels_map=pr_map) + 8
             d = ImageDraw.Draw(panel)
-            d.text((pad, y), "QUICK FAVORITES", font=f_sec, fill=(192, 132, 252, 220))
+            d.text((pad, y), "MY FAVOURITE LOOKS  •  CTRL + 1 / 2 / 3", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
-            fav_actions = [f"Load Slot {i}" for i in range(1, 4)] + [f"Save Slot {i}" for i in range(1, 4)]
-            y = self._draw_pop_chips(panel, pad, y, inner_w, fav_actions, "", "favorite", px0, py0, f_chip) + 8
+            n_fav = len(self.cfg_mgr.get_favorites())
+            match = self.cfg_mgr.matching_favorite()
+            load_keys = [f"Load {i}" for i in range(1, n_fav + 1)]
+            load_map = {k: f"{i + 1}  {self._favorite_label(i, 18)}" for i, k in enumerate(load_keys)}
+            y = self._draw_pop_chips(panel, pad, y, inner_w, load_keys, f"Load {match + 1}" if match is not None else "",
+                                     "favorite", px0, py0, f_chip, labels_map=load_map) + 8
+            manage = [f"Save {i}" for i in range(1, n_fav + 1)] + [f"Clear {i}" for i in range(1, n_fav + 1)]
+            manage_map = {k: k.replace("Save ", "Save to ") for k in manage}
+            y = self._draw_pop_chips(panel, pad, y, inner_w, manage, "", "favorite", px0, py0, f_chip, labels_map=manage_map) + 8
             y = self._draw_pop_chips(panel, pad, y, inner_w, ["Restart Engines", "Refresh Lyrics", "Reset Lyrics Pos"], "", "util", px0, py0, f_chip) + 12
 
             d = ImageDraw.Draw(panel)
@@ -2639,48 +2795,81 @@ class UnifiedDashboard(ctk.CTk):
         self._render_sticky_header()
 
     def _handle_quick_favorite(self, action: str):
+        """Popover chip actions: "Load 1".."Load 3", "Save 1".., "Clear 1".."""
         parts = action.rsplit(" ", 1)
         if len(parts) != 2 or not parts[1].isdigit():
             return
         slot = int(parts[1]) - 1
-        if slot not in range(3):
+        if parts[0] in ("Save", "Save Slot"):
+            self._save_favorite(slot)
+        elif parts[0] == "Clear":
+            if self.cfg_mgr.clear_favorite(slot):
+                self._show_status_toast(f"Cleared favourite {slot + 1}")
+                self._render_hero_stage()
+        else:
+            self._load_favorite(slot)
+
+    def _favorite_label(self, slot: int, max_chars: int = 14) -> str:
+        fav = self.cfg_mgr.get_favorites()[slot]
+        if not fav:
+            return "Empty"
+        name = str(fav.get("name") or f"Look {slot + 1}")
+        return name if len(name) <= max_chars else name[:max_chars - 1].rstrip() + "…"
+
+    def _save_favorite(self, slot=None):
+        """Saves the current look. With no slot: the first empty one (or reports that it is saved/full)."""
+        if slot is None:
+            match = self.cfg_mgr.matching_favorite()
+            if match is not None:
+                self._show_status_toast(f"This look is already favourite {match + 1}")
+                return
+            slot = self.cfg_mgr.first_empty_favorite()
+            if slot is None:
+                self._show_status_toast("All 3 favourites are full: right-click one to replace it")
+                return
+        if not self.cfg_mgr.save_favorite(slot):
             return
-        if parts[0] == "Save Slot":
-            favorites = self.cfg_mgr.config["system"].setdefault("quick_favorites", [None, None, None])
-            while len(favorites) < 3:
-                favorites.append(None)
-            favorites[slot] = {
-                "ambient": deepcopy(self.cfg_mgr.config["ambient"]),
-                "lyrics": deepcopy(self.cfg_mgr.config["lyrics"]),
-                "master_enabled": self.cfg_mgr.config.get("master_enabled", True),
-                "ambient_enabled": self.cfg_mgr.config.get("ambient_enabled", True),
-                "lyrics_enabled": self.cfg_mgr.config.get("lyrics_enabled", True),
-            }
-            self.cfg_mgr.save_config()
+        self._show_status_toast(f"Saved “{self._favorite_label(slot, 24)}” to favourite {slot + 1}")
+        self._render_hero_stage()
+        if self._active_popover:
             self._render_popover()
+
+    def _load_favorite(self, slot: int):
+        if not 0 <= slot < len(self.cfg_mgr.get_favorites()):
             return
-        favorites = self.cfg_mgr.config["system"].get("quick_favorites", [])
-        if slot >= len(favorites) or not isinstance(favorites[slot], dict):
+        if self.cfg_mgr.get_favorites()[slot] is None:
+            self._save_favorite(slot)
             return
-        favorite = favorites[slot]
-        old_display = self.cfg_mgr.config["lyrics"].get("primary_display", "Primary Display")
-        was_lyrics_active = self.engine.is_lyrics_active()
-        self.cfg_mgr.config["ambient"] = deepcopy(favorite.get("ambient", DEFAULT_CONFIG["ambient"]))
-        self.cfg_mgr.config["lyrics"] = deepcopy(favorite.get("lyrics", DEFAULT_CONFIG["lyrics"]))
-        for key in ("master_enabled", "ambient_enabled", "lyrics_enabled"):
-            self.cfg_mgr.config[key] = bool(favorite.get(key, DEFAULT_CONFIG[key]))
-        self.cfg_mgr.save_config()
-        self.master_switch_var.set(self.cfg_mgr.config["master_enabled"])
-        self.lumn_switch_var.set(self.cfg_mgr.config["ambient_enabled"])
-        self.verci_switch_var.set(self.cfg_mgr.config["lyrics_enabled"])
-        self.engine.ambient_engine.reload_from_config()
-        self.engine.backdrop_engine.reload_from_config()
-        self.engine.lyrics_engine.reload_from_config()
+        if not self.cfg_mgr.apply_favorite(slot):
+            return
+        cfg = self.cfg_mgr.config
+        if cfg["lyrics"].get("style") not in self.style_meta:
+            cfg["lyrics"]["style"] = "Ship"
+            self.cfg_mgr.save_config()
+        self.master_switch_var.set(cfg["master_enabled"])
+        self.lumn_switch_var.set(cfg["ambient_enabled"])
+        self.verci_switch_var.set(cfg["lyrics_enabled"])
+        self.override_var.set(cfg["ambient"].get("override_album_color", False))
+        self.audio_react_var.set(cfg["ambient"].get("audio_reactive", True))
+        amb = cfg["ambient"]
+        try:
+            # These setters do the cross-fade / style swap that a plain reload skips.
+            self.engine.backdrop_engine.set_backdrop_style(amb.get("backdrop_style", "2-Blob Aura"))
+            self.engine.backdrop_engine.set_mode(amb.get("album_backdrop", "Desktop Layer"))
+            self.engine.ambient_engine.set_glow_style(amb.get("glow_style", "Rim"))
+        except Exception as e:
+            print(f"[Dashboard] favourite style apply failed: {e}")
+        for eng_name in ("ambient_engine", "backdrop_engine", "lyrics_engine"):
+            eng = getattr(self.engine, eng_name, None)
+            if eng is not None and hasattr(eng, "reload_from_config"):
+                try:
+                    eng.reload_from_config()
+                except Exception as e:
+                    print(f"[Dashboard] {eng_name} reload failed: {e}")
+        self.engine.lyrics_engine._dirty_style = True
         self.engine.sync_state(self.master_switch_var.get(), self.lumn_switch_var.get(), self.verci_switch_var.get())
-        if (was_lyrics_active and self.master_switch_var.get() and self.verci_switch_var.get()
-                and old_display != self.cfg_mgr.config["lyrics"].get("primary_display", "Primary Display")):
-            self.engine.restart_lyrics()
         self._sync_ui_from_config()
+        self._show_status_toast(f"Loaded “{self._favorite_label(slot, 24)}”")
 
     def _cycle_lyric_style(self):
         options = STYLE_OPTIONS
