@@ -35,7 +35,15 @@ export default {
     if (url.pathname === "/api/track/visit" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
       const visits = JSON.parse((await kv.get("visits")) || "[]");
-      visits.unshift({ ip, user_agent: ua, page: body.page || "/", referrer: body.referrer || "", ts: now });
+      visits.unshift({
+        ip,
+        user_agent: ua,
+        user_name: String(body.user_name || "").slice(0, 80),
+        instagram: String(body.instagram || "").slice(0, 80),
+        page: body.page || "/",
+        referrer: body.referrer || "",
+        ts: now,
+      });
       await kv.put("visits", JSON.stringify(visits.slice(0, 200)));
       const total = Number((await kv.get("total_visits")) || "0") + 1;
       await kv.put("total_visits", String(total));

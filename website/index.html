@@ -2374,7 +2374,12 @@
         }).catch(() => {});
       } catch (e) {}
     }
-    trackEvent('/api/track/visit', { page: location.pathname, referrer: document.referrer });
+    trackEvent('/api/track/visit', {
+      page: location.pathname,
+      referrer: document.referrer,
+      user_name: localStorage.getItem('sl_user_name') || '',
+      instagram: localStorage.getItem('sl_user_ig') || ''
+    });
 
     </script>
     <div id="preDlModal" style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(6,6,12,0.75); backdrop-filter:blur(8px); align-items:center; justify-content:center; padding:16px;">
@@ -2470,6 +2475,8 @@
       }
       err.textContent = '';
       const ig = '@' + igRaw;
+      localStorage.setItem('sl_user_name', name);
+      localStorage.setItem('sl_user_ig', ig);
       closePreDlModal();
       trackEvent('/api/track/download', { os: pendingDl.isMac ? 'macos' : 'windows', user_name: name, instagram: ig });
       showToast('⬇️', `Starting direct ${pendingDl.isMac ? 'macOS (.dmg)' : 'Windows (.exe)'} download...`);

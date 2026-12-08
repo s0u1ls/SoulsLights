@@ -145,7 +145,7 @@
         </div>
         <div class="scroll" style="max-height:360px">
           <table>
-            <thead><tr><th>Time</th><th>IP</th><th>Page / Device</th></tr></thead>
+            <thead><tr><th>Time</th><th>User / Instagram</th><th>IP</th><th>Page / Device</th></tr></thead>
             <tbody id="visBody"></tbody>
           </table>
         </div>
@@ -291,9 +291,13 @@ function renderLogs(){
   document.getElementById("usersBody").innerHTML = users.length
     ? users.map(u => `<tr><td><b>${esc(u.user_name || "—")}</b></td><td>${esc(u.instagram || "—")}</td><td style="font-family:monospace">${esc((u.machine_id||"—").slice(0,12))}</td><td>${esc(u.last_track || "—")}</td><td>${esc(u.first_seen || "—")}</td><td>${esc(u.last_seen || "—")}</td></tr>`).join("")
     : `<tr><td colspan="6" style="color:var(--muted); text-align:center">No registered users yet</td></tr>`;
-  document.getElementById("visBody").innerHTML = (statsData.visits || []).map(v =>
-    `<tr><td>${esc(v.ts)}</td><td>${esc(v.ip)}</td><td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(v.page)} • ${esc(v.user_agent)}</td></tr>`
-  ).join("");
+  const byIp = {};
+  users.forEach(u => { if (u.ip && u.user_name) byIp[u.ip] = u; });
+  document.getElementById("visBody").innerHTML = (statsData.visits || []).map(v => {
+    const u = v.user_name ? v : (byIp[v.ip] || {});
+    const who = u.user_name ? `<b>${esc(u.user_name)}</b>${u.instagram ? ` <span style="color:var(--muted)">(${esc(u.instagram)})</span>` : ""}` : `<span style="color:var(--muted)">—</span>`;
+    return `<tr><td>${esc(v.ts)}</td><td>${who}</td><td>${esc(v.ip)}</td><td style="max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(v.page)} • ${esc(v.user_agent)}</td></tr>`;
+  }).join("");
   document.getElementById("dlBody").innerHTML = (statsData.downloads || []).map(d => {
     const who = d.user_name ? `<b>${esc(d.user_name)}</b>${d.instagram ? ` <span style="color:var(--muted)">(${esc(d.instagram)})</span>` : ""}` : `<span style="color:var(--muted)">—</span>`;
     return `<tr><td>${esc(d.ts)}</td><td>${who}</td><td><b>${d.os === 'macos' ? 'macOS .dmg' : 'Windows .exe'}</b></td><td>${esc(d.ip)}</td></tr>`;
