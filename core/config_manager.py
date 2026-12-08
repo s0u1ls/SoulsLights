@@ -15,6 +15,7 @@ DEFAULT_CONFIG = {
     # Ambient Lighting Engine (Lumn)
     "ambient": {
         "glow_intensity": 1.35,          # 0.0 to 3.0
+        "glow_style": "Rim",
         "thickness": "normal",           # subtle, normal, thick, immersive
         "gradient_mode": "Multi Colors", # Multi Colors (2+), 1 Color
         "animation_mode": "Water Drop",  # Water Drop, Liquid Flow, Neon Prism, Beat Pulse, Breathing
@@ -28,14 +29,20 @@ DEFAULT_CONFIG = {
         "audio_reactive": True,
         "chorus_boost": True,
         "album_backdrop": "Desktop Layer",  # Desktop Layer, Cinema Stage, Off
-        "backdrop_style": "2-Blob Aura",    # 2-Blob Aura, Video Reel, Spinning Vinyl, Music Video
+        "backdrop_style": "2-Blob Aura",    # 2-Blob Aura, Lyrics Cutout, Spinning Vinyl, Music Video
         "backdrop_darkness": 0.34,          # 0.15 to 1.0 (higher = richer brighter cover)
-        "backdrop_blur": 7.5                # 0.0 (sharp) to 12.0 (ultra soft)
+        "backdrop_blur": 7.5,               # 0.0 (sharp) to 12.0 (ultra soft)
+        "backdrop_film_grain": True,
+        "backdrop_frost_vignette": True,
+        "chromatic_beat_flash": False,
+        "parallax_enabled": False,
+        "parallax_depth": 0.35,
     },
 
     # Synced Lyrics Overlay Engine (Verci)
     "lyrics": {
         "style": "Fisheye Visual",
+        "primary_display": "Primary Display",
         "auto_sync_colors": True,
         "duet_split": True,
         "custom_accent_color": "#EC4899",
@@ -44,6 +51,8 @@ DEFAULT_CONFIG = {
         "font_scale": 1.0,
         "sync_offset_ms": 0,
         "click_through": True,
+        "fade_when_paused": False,
+        "fade_delay_sec": 8,
         "pos_x": None,
         "pos_y": None,
         "script_mode": "Auto",                # Auto, Native, Romanized
@@ -63,7 +72,12 @@ DEFAULT_CONFIG = {
     "system": {
         "start_with_windows": False,
         "minimize_to_tray": True,
-        "mini_player": False
+        "mini_player": False,
+        "mini_player_x": None,
+        "mini_player_y": None,
+        "mini_player_opacity": 255,
+        "mini_player_pin_on_top": False,
+        "quick_favorites": [None, None, None],
     }
 }
 
@@ -175,6 +189,13 @@ class ConfigManager:
                     config["lyrics"]["auto_sync_colors"] = v.get("auto_sync_colors", True)
                     config["lyrics"]["sync_offset_ms"] = v.get("sync_offset_ms", 0)
                 self._deep_update(config, user_cfg)
+                if config["ambient"].get("backdrop_style") == "Video Reel":
+                    config["ambient"]["backdrop_style"] = "Lyrics Cutout"
+                for key in (
+                    "bloom_forward_speed", "bloom_shake_amplitude", "bloom_shake_frequency",
+                    "bloom_zoom_intensity", "bloom_motion_blur", "bloom_settling_duration",
+                ):
+                    config["lyrics"].pop(key, None)
                 amb = config["ambient"]
                 if not isinstance(amb.get("custom_colors"), list) or not amb["custom_colors"]:
                     amb["custom_colors"] = [amb.get("color_1", "#6366F1"), amb.get("color_2", "#EC4899")]

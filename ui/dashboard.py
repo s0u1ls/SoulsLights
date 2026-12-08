@@ -3,11 +3,14 @@ import customtkinter as ctk
 from tkinter import colorchooser
 import os
 import sys
+import time
 import math
 import random
 import queue
+from copy import deepcopy
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageTk
 
+from core.config_manager import DEFAULT_CONFIG
 from core.platform_utils import (
     IS_MAC, IS_WIN, get_monitors, get_cursor_pos,
     load_pil_font, get_resource_path, UI_FONT_FAMILY
@@ -20,7 +23,7 @@ if IS_WIN:
     import uuid
     from core.win32_utils import (
         user32, kernel32, RECT, POINT, WNDCLASSEXW, WNDPROC, LRESULT,
-        LayeredSurface, HWND_BOTTOM, WS_POPUP,
+        LayeredSurface, HWND_BOTTOM, HWND_TOPMOST, WS_POPUP,
         WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
     )
@@ -58,6 +61,8 @@ STYLE_CATALOG = [
     ("Branches", "Motion scenes", "A glowing curve draws itself as each word lights a pin node.", (12, 56, 40), (48, 134, 88)),
     ("Web", "Motion scenes", "Each line spins into an orbital spiderweb around a silver spider.", (42, 26, 14), (176, 96, 36)),
     ("Constellation", "Motion scenes", "Full-line random starfield connected by glowing shooting stars.", (24, 20, 64), (92, 72, 146)),
+    ("Bloom", "Kinetic type", "One huge serif word smears across a dark neon bloom like a long-exposure photo.", (18, 8, 32), (168, 82, 196)),
+    ("Karaoke", "Kinetic type", "Black-weight poster line on blurred album colour, active word lit with a caret.", (58, 12, 40), (232, 92, 150)),
     ("Native Design", "Phone screens", "Lyrics arrive live as a clean iOS message thread.", (12, 46, 84), (48, 118, 176)),
 ]
 
@@ -552,6 +557,56 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
         d.rounded_rectangle([bx0 + int(bw * 0.30), b2_y0, bx0 + bw, b2_y0 + bh_u], radius=7, fill=(0, 118, 255, 255))
         d.text((bx0 + int(bw * 0.30) + 6, b2_y0 + int(2.5 * s)), "You know I don't play", font=f_tiny, fill=(255, 255, 255, 255))
 
+    elif style_name == "Bloom":
+        if radius:
+            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(9, 7, 14, 255))
+        else:
+            d.rectangle([0, 0, w, h], fill=(9, 7, 14, 255))
+        bloom_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(bloom_im)
+        bd.ellipse([-w * 0.20, h * 0.44, w * 0.62, h * 1.55], fill=(150, 60, 200, 175))
+        bd.ellipse([w * 0.46, -h * 0.42, w * 1.22, h * 0.55], fill=(190, 70, 170, 135))
+        bloom_im = bloom_im.filter(ImageFilter.GaussianBlur(radius=max(4, int(h * 0.15))))
+        img.alpha_composite(bloom_im, (0, 0))
+        d = ImageDraw.Draw(img)
+        f_ser = _load_font("georgiab.ttf", max(9, int((34 if is_hero else 19) * s)))
+        f_ser_sm = _load_font("georgia.ttf", max(6, int((11 if is_hero else 8) * s)))
+        smear_p = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(t_phase * 2.2))
+        d.text((cx, int(h * (0.30 if is_hero else 0.26))), "won't you kiss", font=f_ser_sm,
+               fill=(214, 208, 226, 158), anchor="mm")
+        for gi, gx in enumerate((30, 21, 13, 6)):
+            if not is_hero:
+                break
+            a_g = int((20 + gi * 16) * smear_p)
+            if a_g > 4:
+                d.text((cx - int(gx * s * smear_p), int(h * (0.60 if is_hero else 0.64))), "won't", font=f_ser,
+                       fill=(255, 252, 255, a_g), anchor="mm")
+        d.text((cx, int(h * (0.60 if is_hero else 0.64))), "won't", font=f_ser,
+               fill=(255, 252, 255, 238), anchor="mm")
+
+    elif style_name == "Karaoke":
+        if radius:
+            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(18, 8, 22, 255))
+        else:
+            d.rectangle([0, 0, w, h], fill=(18, 8, 22, 255))
+        bloom_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        bd = ImageDraw.Draw(bloom_im)
+        bd.ellipse([-w * 0.15, h * 0.30, w * 0.70, h * 1.45], fill=(232, 92, 150, 200))
+        bd.ellipse([w * 0.45, -h * 0.35, w * 1.25, h * 0.75], fill=(190, 150, 90, 120))
+        bd.ellipse([w * 0.10, -h * 0.20, w * 0.80, h * 0.55], fill=(120, 40, 90, 150))
+        bloom_im = bloom_im.filter(ImageFilter.GaussianBlur(radius=max(4, int(h * 0.17))))
+        img.alpha_composite(bloom_im, (0, 0))
+        d = ImageDraw.Draw(img)
+        f_k = _load_font("ariblk.ttf", max(9, int((26 if is_hero else 15) * s)))
+        f_k_sm = _load_font("ariblk.ttf", max(7, int((18 if is_hero else 11) * s)))
+        d.text((cx, int(h * 0.36)), "won't you", font=f_k_sm, fill=(255, 244, 248, 225), anchor="mm")
+        act_x = cx + int(14 * s)
+        d.text((act_x, int(h * 0.62)), "kiss", font=f_k, fill=(255, 150, 195, 250), anchor="mm")
+        bar_h = int((14 if is_hero else 9) * s)
+        bar_x = act_x - int(f_k.getlength("kiss") * 0.5) - int(7 * s)
+        d.rounded_rectangle([bar_x, int(h * 0.62 - bar_h * 0.5), bar_x + max(2, int(3 * s)), int(h * 0.62 + bar_h * 0.5)],
+                            radius=2, fill=(255, 150, 195, 250))
+
     elif style_name == "Neon Noir":
         d.rectangle([0, 0, w, h], fill=(0, 0, 0, 255))
         pulse = 0.5 + 0.5 * math.sin(t_phase * 2.6)
@@ -572,7 +627,7 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
 class MiniPlayerPill:
     """Desktop-only per-pixel transparent Liquid-Glass pill (album art + live waveform + playback)."""
 
-    PILL_W = 344
+    PILL_W = 370
     PILL_H = 68
 
     def __init__(self, dashboard):
@@ -585,12 +640,28 @@ class MiniPlayerPill:
         self._visible = False
         self._tick_job = None
         self._disposed = False
+        self._hover_controls = bool(IS_MAC)
+        self._controls_alpha = 1.0 if IS_MAC else 0.0
 
         mons = get_monitors()
         prim = [m for m in mons if m["primary"]] or mons[:1]
         m = prim[0]
-        self._win_x = m["x"] + max(16, m["w"] - self.PILL_W - 28)
-        self._win_y = m["y"] + max(16, m["h"] - self.PILL_H - 96)
+        sys_cfg = dashboard.cfg_mgr.config.get("system", {})
+        saved_x, saved_y = sys_cfg.get("mini_player_x"), sys_cfg.get("mini_player_y")
+        default_x = m["x"] + max(16, m["w"] - self.PILL_W - 28)
+        default_y = m["y"] + max(16, m["h"] - self.PILL_H - 96)
+        saved_x = int(saved_x) if saved_x is not None else None
+        saved_y = int(saved_y) if saved_y is not None else None
+        saved_is_visible = saved_x is not None and saved_y is not None and any(
+            saved_x + 80 > mon["x"] and saved_x < mon["x"] + mon["w"] - 80
+            and saved_y + 32 > mon["y"] and saved_y < mon["y"] + mon["h"] - 32
+            for mon in mons
+        )
+        self._win_x = saved_x if saved_is_visible else default_x
+        self._win_y = saved_y if saved_is_visible else default_y
+        self._opacity = max(130, min(255, int(sys_cfg.get("mini_player_opacity", 255))))
+        self._pinned_on_top = bool(sys_cfg.get("mini_player_pin_on_top", False))
+        self._position_save_job = None
 
         self._hwnd = None
         self._surf = None
@@ -633,10 +704,16 @@ class MiniPlayerPill:
             )
 
     def _ensure_desktop_z(self):
-        """Pins the mini player strictly on Desktop behind all open apps and above desktop wallpaper/backdrop."""
+        """Keeps the mini player on the desktop, unless the user pins it above windows."""
         if not IS_WIN or not self._hwnd:
             return
         try:
+            if self._pinned_on_top:
+                user32.SetWindowPos(
+                    self._hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                return
             user32.SetWindowPos(
                 self._hwnd, HWND_BOTTOM, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
@@ -658,7 +735,7 @@ class MiniPlayerPill:
         if msg == 0x0046:  # WM_WINDOWPOSCHANGING
             try:
                 wp = ctypes.cast(lparam, ctypes.POINTER(_MINI_WINDOWPOS))
-                wp.contents.hwndInsertAfter = HWND_BOTTOM
+                wp.contents.hwndInsertAfter = HWND_TOPMOST if self._pinned_on_top else HWND_BOTTOM
                 wp.contents.flags |= SWP_NOACTIVATE
             except Exception:
                 pass
@@ -666,6 +743,10 @@ class MiniPlayerPill:
         if msg == 0x0201:  # WM_LBUTTONDOWN
             lx = ctypes.c_short(lparam & 0xFFFF).value
             ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            if not self._hover_controls:
+                self._hover_controls = True
+                self._controls_alpha = 1.0
+                self._render()
             act = self._hit(lx, ly)
             if act:
                 self._dragging = False
@@ -685,9 +766,22 @@ class MiniPlayerPill:
                     pass
             return 0
         if msg == 0x0200:  # WM_MOUSEMOVE
+            if not self._hover_controls:
+                self._hover_controls = True
+                self._controls_alpha = max(self._controls_alpha, 0.08)
+                try:
+                    class _TRACKMOUSEEVENT(ctypes.Structure):
+                        _fields_ = [("cbSize", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                                    ("hwndTrack", wintypes.HWND), ("dwHoverTime", wintypes.DWORD)]
+                    tme = _TRACKMOUSEEVENT(ctypes.sizeof(_TRACKMOUSEEVENT), 0x00000002, hwnd, 0)
+                    user32.TrackMouseEvent(ctypes.byref(tme))
+                except Exception:
+                    pass
+                self._render()
             if self._dragging and self._drag_off is not None:
                 if not (wparam & 0x0001):
                     self._dragging = False
+                    self._save_position()
                     try:
                         user32.ReleaseCapture()
                     except Exception:
@@ -698,15 +792,19 @@ class MiniPlayerPill:
                 self._win_x = int(pt.x) - self._drag_off[0]
                 self._win_y = int(pt.y) - self._drag_off[1]
                 user32.SetWindowPos(
-                    hwnd, HWND_BOTTOM, self._win_x, self._win_y, 0, 0,
+                    hwnd, HWND_TOPMOST if self._pinned_on_top else HWND_BOTTOM, self._win_x, self._win_y, 0, 0,
                     SWP_NOSIZE | SWP_NOACTIVATE,
                 )
                 self._ensure_desktop_z()
+            return 0
+        if msg == 0x02A3:  # WM_MOUSELEAVE
+            self._hover_controls = False
             return 0
         if msg == 0x0202:  # WM_LBUTTONUP
             if self._dragging:
                 self._dragging = False
                 self._drag_off = None
+                self._save_position()
                 try:
                     user32.ReleaseCapture()
                 except Exception:
@@ -716,6 +814,12 @@ class MiniPlayerPill:
 
     def _on_mac_move(self, nx: int, ny: int):
         self._win_x, self._win_y = int(nx), int(ny)
+        if self._position_save_job:
+            try:
+                self.dash.after_cancel(self._position_save_job)
+            except Exception:
+                pass
+        self._position_save_job = self.dash.after(350, self._save_position)
 
     def _on_mac_click(self, lx: int, ly: int) -> bool:
         act = self._hit(lx, ly)
@@ -731,6 +835,22 @@ class MiniPlayerPill:
             self.dash.media_mon.send_play_pause()
         elif act == "next":
             self.dash.media_mon.send_next()
+        elif act == "opacity":
+            self._opacity = 195 if self._opacity >= 230 else 255
+            self.dash.cfg_mgr.config["system"]["mini_player_opacity"] = self._opacity
+            self.dash.cfg_mgr.save_config()
+        elif act == "pin":
+            self._pinned_on_top = not self._pinned_on_top
+            self.dash.cfg_mgr.config["system"]["mini_player_pin_on_top"] = self._pinned_on_top
+            self.dash.cfg_mgr.save_config()
+            self._ensure_desktop_z()
+
+    def _save_position(self):
+        self._position_save_job = None
+        sys_cfg = self.dash.cfg_mgr.config["system"]
+        sys_cfg["mini_player_x"] = int(self._win_x)
+        sys_cfg["mini_player_y"] = int(self._win_y)
+        self.dash.cfg_mgr.save_config()
 
     def show_pill(self):
         if self._disposed or self._visible:
@@ -793,7 +913,7 @@ class MiniPlayerPill:
         if not self._visible or self._disposed:
             return
         self._render()
-        self._tick_job = self.dash.after(55, self._schedule_tick)
+        self._tick_job = self.dash.after(40, self._schedule_tick)
 
     def _hit(self, x: int, y: int):
         for act, (x0, y0, x1, y1) in self._hits:
@@ -822,6 +942,9 @@ class MiniPlayerPill:
         c1 = _hx(cols[0], (168, 85, 247))
         c2 = _hx(cols[1] if len(cols) > 1 else cols[0], (236, 72, 153))
         e_lvl = float(getattr(self.dash.engine.lyrics_engine, "energy_boost", 0.0))
+        target_control_alpha = 1.0 if self._hover_controls else 0.0
+        self._controls_alpha += (target_control_alpha - self._controls_alpha) * 0.28
+        control_alpha = max(0.0, min(1.0, self._controls_alpha))
 
         self._phase += 0.24 if is_play else 0.04
         panel_fill = Image.new("RGBA", (W, H), (22, 20, 38, 214))
@@ -899,15 +1022,20 @@ class MiniPlayerPill:
             ("prev", ctrl_x, 20, 28, False),
             ("play", ctrl_x + 33, 16, 36, True),
             ("next", ctrl_x + 74, 20, 28, False),
+            ("pin", 308, 22, 22, False),
+            ("opacity", 336, 22, 22, False),
         ]
         for bid, bx, by, bsz, is_pri in btn_specs:
+            if control_alpha < 0.035:
+                continue
             bm = _rounded_mask(bsz, bsz, bsz // 2)
-            fill_b = (*c2, 240) if is_pri else (58, 52, 92, 196)
+            base_a = 240 if is_pri else 196
+            fill_b = (*c2, int(base_a * control_alpha)) if is_pri else (58, 52, 92, int(base_a * control_alpha))
             img.paste(Image.new("RGBA", (bsz, bsz), fill_b), (bx, by), bm)
-            img.alpha_composite(_rounded_outline_overlay(bsz, bsz, bsz // 2, (255, 255, 255, 145 if is_pri else 118)), (bx, by))
+            img.alpha_composite(_rounded_outline_overlay(bsz, bsz, bsz // 2, (255, 255, 255, int((145 if is_pri else 118) * control_alpha))), (bx, by))
             bd = ImageDraw.Draw(img)
             mcx, mcy = bx + bsz // 2, by + bsz // 2
-            fg = (255, 255, 255, 250)
+            fg = (255, 255, 255, int(250 * control_alpha))
             if bid == "prev":
                 bd.polygon([(mcx + 3, mcy - 4), (mcx - 3, mcy), (mcx + 3, mcy + 4)], fill=fg)
                 bd.rectangle([mcx - 5, mcy - 4, mcx - 3, mcy + 4], fill=fg)
@@ -920,7 +1048,18 @@ class MiniPlayerPill:
                     bd.rectangle([mcx + 1, mcy - 5, mcx + 4, mcy + 5], fill=fg)
                 else:
                     bd.polygon([(mcx - 3, mcy - 5), (mcx + 5, mcy), (mcx - 3, mcy + 5)], fill=fg)
-            hits.append((bid, (bx, by, bx + bsz, by + bsz)))
+            elif bid == "opacity":
+                bd.ellipse([mcx - 5, mcy - 5, mcx + 5, mcy + 5], outline=fg, width=1)
+                bd.rectangle([mcx, mcy - 4, mcx + 4, mcy + 4], fill=fg if self._opacity >= 230 else (fg[0], fg[1], fg[2], 92))
+            elif bid == "pin":
+                bd.line([(mcx - 4, mcy - 5), (mcx + 4, mcy - 5)], fill=fg, width=2)
+                bd.line([(mcx, mcy - 5), (mcx, mcy + 1)], fill=fg, width=2)
+                bd.line([(mcx - 5, mcy + 1), (mcx + 5, mcy + 1)], fill=fg, width=2)
+                bd.line([(mcx, mcy + 1), (mcx - 3, mcy + 6)], fill=fg, width=2)
+                if self._pinned_on_top:
+                    bd.ellipse([mcx + 3, mcy - 6, mcx + 6, mcy - 3], fill=(255, 210, 140, int(255 * control_alpha)))
+            if control_alpha > 0.035:
+                hits.append((bid, (bx, by, bx + bsz, by + bsz)))
 
         self._hits = hits
         # Premultiply RGB by alpha for silky per-pixel compositing with zero dark fringing
@@ -929,14 +1068,14 @@ class MiniPlayerPill:
         premul.putalpha(a_ch)
         if IS_WIN and self._surf and self._hwnd:
             self._surf.upload_pil_rgba(premul)
-            self._surf.present(self._hwnd, self._win_x, self._win_y, master_alpha=255)
+            self._surf.present(self._hwnd, self._win_x, self._win_y, master_alpha=self._opacity)
             fg = user32.GetForegroundWindow()
             if fg != self._last_fg:
                 self._last_fg = fg
                 self._ensure_desktop_z()
         elif IS_MAC and self._mac_surf and self._mac_win:
             self._mac_surf.upload_pil_rgba(premul)
-            self._mac_surf.present(self._mac_win, master_alpha=255)
+            self._mac_surf.present(self._mac_win, master_alpha=self._opacity)
 
 
 class UnifiedDashboard(ctk.CTk):
@@ -959,6 +1098,10 @@ class UnifiedDashboard(ctk.CTk):
         self.media_mon = media_monitor
         self.on_quit_callback = on_quit_callback
 
+        self.style_catalog = STYLE_CATALOG
+        self.style_options = [s[0] for s in self.style_catalog]
+        self.style_meta = {name: (cat, desc, c1, c2) for name, cat, desc, c1, c2 in self.style_catalog}
+
         self.title("SoulsLights")
         self.geometry(f"{self.WIN_W}x{self.WIN_H}")
         self.minsize(980, 660)
@@ -975,6 +1118,9 @@ class UnifiedDashboard(ctk.CTk):
             except Exception:
                 pass
         self._saved_geom = None
+        self._cw, self._ch = self.CARD_W, self.CARD_H
+        self._card_img_w = self.CARD_W
+        self._card_resize_job = None
 
         self.COLOR_BG = "#000000"
         self.COLOR_SURFACE = "#14161C"
@@ -1030,7 +1176,7 @@ class UnifiedDashboard(ctk.CTk):
         self._qr_cache = {}
         self._mini_pill = MiniPlayerPill(self)
 
-        if lyr.get("style") not in STYLE_META:
+        if lyr.get("style") not in self.style_meta:
             lyr["style"] = "Ship"
 
         self._build_canvas_ui()
@@ -1136,7 +1282,7 @@ class UnifiedDashboard(ctk.CTk):
         )
 
         # Create 4-column style cards
-        for idx_s, (sname, cat, _desc, _c1, _c2) in enumerate(STYLE_CATALOG):
+        for idx_s, (sname, cat, _desc, _c1, _c2) in enumerate(self.style_catalog):
             r_i, c_i = divmod(idx_s, 4)
             cx0 = self.PAD_X + c_i * (self.CARD_W + self.CARD_GAP_X)
             cy0 = self.GRID_TOP + r_i * self.CARD_ROW_H
@@ -1186,42 +1332,72 @@ class UnifiedDashboard(ctk.CTk):
             self._render_sticky_header()
             if self._active_popover:
                 self._render_popover()
+            cw, ch, _g, _r = self._card_metrics(w)
+            if abs(cw - self._card_img_w) > 6:
+                if self._card_resize_job is not None:
+                    try:
+                        self.after_cancel(self._card_resize_job)
+                    except Exception:
+                        pass
+                self._card_resize_job = self.after(170, self._rescale_cards)
+
+    def _card_metrics(self, w: int):
+        """Card size follows the window width, so the grid scales instead of stretching gaps."""
+        w = max(920, int(w))
+        gap = self.CARD_GAP_X
+        cw = int((w - 2 * self.PAD_X - 3 * gap) / 4)
+        cw = max(self.CARD_W, min(int(self.CARD_W * 1.9), cw))
+        ch = max(self.CARD_H, int(round(cw * (self.CARD_H / float(self.CARD_W)))))
+        return cw, ch, gap, ch + 62
 
     def _reposition_grid(self):
         w, h = self._cur_size()
-        col_gap = max(16, (w - 2 * self.PAD_X - 4 * self.CARD_W) // 3)
+        cw, ch, col_gap, row_h = self._card_metrics(w)
+        self._cw, self._ch = cw, ch
         sy = self._scroll_y
         self.canvas.coords(self.hero_item, 0, -sy)
         self.canvas.coords(self.all_styles_lbl_item, self.PAD_X, 566 - sy)
         self.canvas.coords(self.status_txt_item, w - self.PAD_X, 572 - sy)
+        fs = max(10, int(round(11 * cw / float(self.CARD_W))))
+        fs_cat = max(9, fs - 1)
         max_y = 600
-        for idx_s, (sname, _cat, _desc, _c1, _c2) in enumerate(STYLE_CATALOG):
+        for idx_s, (sname, _cat, _desc, _c1, _c2) in enumerate(self.style_catalog):
             r_i, c_i = divmod(idx_s, 4)
-            cx0 = self.PAD_X + c_i * (self.CARD_W + col_gap)
-            cy0 = self.GRID_TOP + r_i * self.CARD_ROW_H - sy
+            cx0 = self.PAD_X + c_i * (cw + col_gap)
+            cy0 = self.GRID_TOP + r_i * row_h - sy
             item_img, item_lbl, item_cat, _, _ = self._card_items[sname]
             self.canvas.coords(item_img, cx0, cy0)
-            self.canvas.coords(item_lbl, cx0 + 2, cy0 + self.CARD_H + 10)
-            self.canvas.coords(item_cat, cx0 + 2, cy0 + self.CARD_H + 30)
+            self.canvas.coords(item_lbl, cx0 + 2, cy0 + ch + 10)
+            self.canvas.coords(item_cat, cx0 + 2, cy0 + ch + 30)
+            self.canvas.itemconfig(item_lbl, font=(UI_FONT_FAMILY, fs, "bold"))
+            self.canvas.itemconfig(item_cat, font=(UI_FONT_FAMILY, fs_cat))
             self._card_items[sname] = (item_img, item_lbl, item_cat, cx0, cy0 + sy)
-            max_y = max(max_y, self.GRID_TOP + (r_i + 1) * self.CARD_ROW_H + 20)
+            max_y = max(max_y, self.GRID_TOP + (r_i + 1) * row_h + 20)
         self._max_scroll = max(0, max_y - h)
 
+    def _rescale_cards(self):
+        self._card_resize_job = None
+        if getattr(self, "_disposed", False):
+            return
+        self._render_all_cards()
+
     def _render_single_card(self, sname: str, t_phase: float = 0.0):
-        cat, _desc, c1, c2 = STYLE_META[sname]
+        cat, _desc, c1, c2 = self.style_meta[sname]
         cur_style = self.cfg_mgr.config["lyrics"].get("style", "Ship")
         is_sel = (sname == cur_style)
         is_hov = (sname == self._hovered_style)
 
-        card_pil = _render_style_preview(sname, self.CARD_W, self.CARD_H, c1, c2, is_hero=False, t_phase=t_phase, radius=14)
+        cw, ch = self._cw, self._ch
+        self._card_img_w = cw
+        card_pil = _render_style_preview(sname, cw, ch, c1, c2, is_hero=False, t_phase=t_phase, radius=14)
         d = ImageDraw.Draw(card_pil)
         if is_sel:
-            rim = _rounded_outline_overlay(self.CARD_W, self.CARD_H, 14, (255, 255, 255, 240), width=2)
+            rim = _rounded_outline_overlay(cw, ch, 14, (255, 255, 255, 240), width=2)
             card_pil.alpha_composite(rim, (0, 0))
             d = ImageDraw.Draw(card_pil)
             # Picture 2 crisp white 4x vector-checkmark + "Selected" pill at top right
             f_b = _load_font("segoeuib.ttf", 11)
-            bx1, by0 = self.CARD_W - 10, 10
+            bx1, by0 = cw - 10, 10
             bx0, by1 = bx1 - 78, by0 + 22
             pill_m = _rounded_mask(bx1 - bx0, by1 - by0, 11)
             card_pil.paste(Image.new("RGBA", (bx1 - bx0, by1 - by0), (255, 255, 255, 248)), (bx0, by0), pill_m)
@@ -1229,9 +1405,9 @@ class UnifiedDashboard(ctk.CTk):
             d = ImageDraw.Draw(card_pil)
             d.text((bx0 + 23, by0 + 4), "Selected", font=f_b, fill=(14, 17, 24, 255))
         elif is_hov:
-            card_pil.alpha_composite(_rounded_outline_overlay(self.CARD_W, self.CARD_H, 14, (216, 180, 254, 195), width=2), (0, 0))
+            card_pil.alpha_composite(_rounded_outline_overlay(cw, ch, 14, (216, 180, 254, 195), width=2), (0, 0))
         else:
-            card_pil.alpha_composite(_rounded_outline_overlay(self.CARD_W, self.CARD_H, 14, (255, 255, 255, 38), width=1), (0, 0))
+            card_pil.alpha_composite(_rounded_outline_overlay(cw, ch, 14, (255, 255, 255, 38), width=1), (0, 0))
 
         tk_img = ImageTk.PhotoImage(card_pil)
         self._tk_photos[f"card_{sname}"] = tk_img
@@ -1239,16 +1415,16 @@ class UnifiedDashboard(ctk.CTk):
         self.canvas.itemconfig(item_img, image=tk_img)
 
     def _render_all_cards(self):
-        for sname in STYLE_OPTIONS:
-            self._render_single_card(sname, t_phase=self._anim_phase if sname == self._hovered_style else 0.0)
         self._reposition_grid()
+        for sname in self.style_options:
+            self._render_single_card(sname, t_phase=self._anim_phase if sname == self._hovered_style else 0.0)
 
     def _render_hero_stage(self):
         """Renders Picture 1 Hero banner onto a single clean PIL RGBA image (zero opaque box artifacts)."""
         w, _ = self._cur_size()
         hh = self.HERO_H
         cur_style = self.cfg_mgr.config["lyrics"].get("style", "Ship")
-        cat, desc, c1, c2 = STYLE_META.get(cur_style, STYLE_META["Ship"])
+        cat, desc, c1, c2 = self.style_meta.get(cur_style, self.style_meta[self.style_options[0]])
 
         hero = _render_style_preview(cur_style, w, hh, c1, c2, is_hero=True, t_phase=self._anim_phase, radius=0)
         # Smooth alpha-composited dark fade at bottom edge into #000000 (keeps alpha=255!)
@@ -1297,10 +1473,10 @@ class UnifiedDashboard(ctk.CTk):
         d = ImageDraw.Draw(hero)
 
         # Bottom-center 10 pagination dots
-        dot_span = (len(STYLE_OPTIONS) - 1) * 16
+        dot_span = (len(self.style_options) - 1) * 16
         dx_start = w // 2 - dot_span // 2
         dy_dot = hh - 24
-        for idx_d, nm in enumerate(STYLE_OPTIONS):
+        for idx_d, nm in enumerate(self.style_options):
             dx = dx_start + idx_d * 16
             r_d = 3 if nm == cur_style else 2
             col_d = (255, 255, 255, 245) if nm == cur_style else (255, 255, 255, 85)
@@ -1315,7 +1491,7 @@ class UnifiedDashboard(ctk.CTk):
             ("toggle_lock", (cta_x0, cta_y0, cta_x1, cta_y1)),
             ("toggle_pin", (px0, py0, px1, py1)),
         ]
-        for idx_d, nm in enumerate(STYLE_OPTIONS):
+        for idx_d, nm in enumerate(self.style_options):
             dx = dx_start + idx_d * 16
             self._hero_hits.append((f"select:{nm}", (dx - 7, dy_dot - 7, dx + 7, dy_dot + 7)))
 
@@ -1324,7 +1500,7 @@ class UnifiedDashboard(ctk.CTk):
         w, _ = self._cur_size()
         hdr_h = 56
         cur_style = self.cfg_mgr.config["lyrics"].get("style", "Ship")
-        _, _, c1, c2 = STYLE_META.get(cur_style, STYLE_META["Ship"])
+        _, _, c1, c2 = self.style_meta.get(cur_style, self.style_meta[self.style_options[0]])
 
         if self._scroll_y < self.HERO_H - hdr_h:
             base = _get_cached_gradient(w, self.HERO_H, c1, c2, 20, hash(cur_style) & 0xFFFF).crop((0, self._scroll_y, w, self._scroll_y + hdr_h))
@@ -1493,6 +1669,11 @@ class UnifiedDashboard(ctk.CTk):
             bal = round(val, 2)
             self.cfg_mgr.config["ambient"]["color_balance"] = bal
             self.engine.ambient_engine.set_balance(bal)
+        elif sid == "parallax_depth":
+            depth = round(val, 2)
+            self.cfg_mgr.config["ambient"]["parallax_depth"] = depth
+            self.engine.backdrop_engine.set_parallax(self.cfg_mgr.config["ambient"].get("parallax_enabled", False), depth)
+            self.engine.lyrics_engine.set_parallax(self.cfg_mgr.config["ambient"].get("parallax_enabled", False), depth)
         elif sid == "bg_depth":
             bd = round(val, 2)
             self.cfg_mgr.config["ambient"]["backdrop_darkness"] = bd
@@ -1501,6 +1682,10 @@ class UnifiedDashboard(ctk.CTk):
             bl = round(val, 2)
             self.cfg_mgr.config["ambient"]["backdrop_blur"] = bl
             self.engine.backdrop_engine.set_blur(bl)
+        elif sid == "fade_delay":
+            sec = round(val)
+            self.cfg_mgr.config["lyrics"]["fade_delay_sec"] = sec
+            self.engine.lyrics_engine.set_fade_delay(sec)
         if save:
             self.cfg_mgr.save_config()
         self._render_popover()
@@ -1624,21 +1809,31 @@ class UnifiedDashboard(ctk.CTk):
                 self._render_popover()
 
     def _tick_previews(self):
-        """Smoothly animates the Hero artwork and whichever style card is hovered."""
+        """Smoothly animates the Hero artwork and whichever style card is hovered.
+
+        The phase advances with the clock (not per tick) so the motion runs at the same speed
+        whatever the timer does. The hovered card repaints every tick, while the large hero
+        composition keeps its own slower cadence so it never ties up the UI thread.
+        """
         try:
             if self.state() != "withdrawn":
-                self._anim_phase += 0.14
-                if self._scroll_y < self.HERO_H:
+                now = time.perf_counter()
+                dt = now - getattr(self, "_last_preview_t", now - 0.09)
+                self._last_preview_t = now
+                self._anim_phase += min(0.30, max(0.02, dt)) * 1.55
+                if self._scroll_y < self.HERO_H and (now - getattr(self, "_last_hero_t", 0.0)) >= 0.09:
+                    self._last_hero_t = now
                     self._render_hero_stage()
                 if self._hovered_style:
                     self._render_single_card(self._hovered_style, t_phase=self._anim_phase)
         except Exception:
             pass
-        self.after(90, self._tick_previews)
+        self.after(55, self._tick_previews)
 
     # ---- Liquid-Glass Purple Popover Settings Sheet (100% Unified PIL Glass Canvas) ----
     def _select_style(self, style_name: str):
-        self.cfg_mgr.config["lyrics"]["style"] = style_name
+        lyr_cfg = self.cfg_mgr.config["lyrics"]
+        lyr_cfg["style"] = style_name
         self.cfg_mgr.save_config()
         self.engine.lyrics_engine.set_style(style_name)
         self._render_hero_stage()
@@ -1647,8 +1842,8 @@ class UnifiedDashboard(ctk.CTk):
 
     def _step_style(self, delta: int):
         cur = self.cfg_mgr.config["lyrics"].get("style", "Ship")
-        idx = STYLE_OPTIONS.index(cur) if cur in STYLE_OPTIONS else 0
-        self._select_style(STYLE_OPTIONS[(idx + delta) % len(STYLE_OPTIONS)])
+        idx = self.style_options.index(cur) if cur in self.style_options else 0
+        self._select_style(self.style_options[(idx + delta) % len(self.style_options)])
 
     def _close_popover(self):
         self._active_popover = None
@@ -1671,7 +1866,7 @@ class UnifiedDashboard(ctk.CTk):
         """Composites actual scrolled background beneath (rx0, ry0, rw, rh) for genuine glass blur."""
         w, _ = self._cur_size()
         cur_style = self.cfg_mgr.config["lyrics"].get("style", "Ship")
-        _, _, c1, c2 = STYLE_META.get(cur_style, STYLE_META["Ship"])
+        _, _, c1, c2 = self.style_meta.get(cur_style, self.style_meta[self.style_options[0]])
         bg = Image.new("RGBA", (rw, rh), (6, 7, 11, 255))
         sy = self._scroll_y
         # Intersection with Hero stage
@@ -1689,7 +1884,7 @@ class UnifiedDashboard(ctk.CTk):
             ix0, iy0 = max(rx0, cx0), max(ry0, cy_s)
             ix1, iy1 = min(rx0 + rw, cx0 + self.CARD_W), min(ry0 + rh, cy_s + self.CARD_H)
             if ix1 > ix0 and iy1 > iy0:
-                _, _, cc1, cc2 = STYLE_META[sname]
+                _, _, cc1, cc2 = self.style_meta[sname]
                 cg = _get_cached_gradient(self.CARD_W, self.CARD_H, cc1, cc2, 12, hash(sname) & 0xFFFF, radius=14)
                 crop_c = cg.crop((ix0 - cx0, iy0 - cy_s, ix1 - cx0, iy1 - cy_s))
                 bg.alpha_composite(crop_c, (ix0 - rx0, iy0 - ry0))
@@ -1807,7 +2002,7 @@ class UnifiedDashboard(ctk.CTk):
         colors_list = list(amb.get("custom_colors") or [amb.get("color_1", "#6366F1"), amb.get("color_2", "#EC4899")])
         pop_w = 604 if key == "Glow" else 584
         extra_col_rows = max(0, (len(colors_list) + 2) // 13) if key == "Glow" else 0
-        pop_h = {"Lyrics": 496, "Glow": 506 + extra_col_rows * 30, "Screen": 468, "Options": 532}.get(key, 340)
+        pop_h = {"Lyrics": 650, "Glow": 612 + extra_col_rows * 30, "Screen": 566, "Options": 700}.get(key, 340)
         px0 = max(18, (w - pop_w) // 2)
         py0 = 56
         self._popover_rect = (px0, py0, px0 + pop_w, py0 + pop_h)
@@ -1844,6 +2039,16 @@ class UnifiedDashboard(ctk.CTk):
             "Options": "Keybinds & General Options",
         }
         d.text((pad, 16), titles.get(key, key), font=f_title, fill=(248, 246, 255, 250))
+        if key in ("Lyrics", "Glow", "Screen"):
+            reset_label = "Reset to Defaults"
+            reset_font = _load_font("segoeui.ttf", 10)
+            reset_w = int(d.textlength(reset_label, font=reset_font)) + 18
+            reset_x = pop_w - pad - 26 - reset_w - 8
+            reset_mask = _rounded_mask(reset_w, 26, 13)
+            panel.paste(Image.new("RGBA", (reset_w, 26), (62, 52, 92, 185)), (reset_x, 14), reset_mask)
+            panel.alpha_composite(_rounded_outline_overlay(reset_w, 26, 13, (216, 180, 254, 112)), (reset_x, 14))
+            ImageDraw.Draw(panel).text((reset_x + 9, 20), reset_label, font=reset_font, fill=(236, 225, 255, 245))
+            self._popover_hits.append(("pop:reset_defaults", (px0 + reset_x, py0 + 14, px0 + reset_x + reset_w, py0 + 40)))
         cx_btn = pop_w - pad - 26
         cm_x = _rounded_mask(26, 26, 13)
         panel.paste(Image.new("RGBA", (26, 26), (62, 52, 92, 205)), (cx_btn, 14), cm_x)
@@ -1862,10 +2067,9 @@ class UnifiedDashboard(ctk.CTk):
             self._draw_pop_toggle(panel, pad, y, "Album Colors", self.auto_sync_var.get(), "toggle_lyr_sync", px0, py0, f_lbl)
             self._draw_pop_toggle(panel, pad + 260, y, "Duet Vocal Split", self.duet_split_var.get(), "toggle_duet_split", px0, py0, f_lbl)
             y += 38
-
             sc = float(lyr.get("font_scale", 1.0))
             norm_sc = (max(0.6, min(2.8, sc)) - 0.6) / 2.2
-            self._draw_pop_slider(panel, pad, y, inner_w, "Lyric Size (click badge to reset)", f"{int(round(sc * 100))}%", norm_sc, "font_scale", 0.6, 2.8, px0, py0, f_lbl, f_val, reset_act="reset_scale")
+            self._draw_pop_slider(panel, pad, y, inner_w, "Lyric Size (click badge to reset)", f"{int(round(sc / 2.8 * 100))}%", norm_sc, "font_scale", 0.6, 2.8, px0, py0, f_lbl, f_val, reset_act="reset_scale")
             y += 50
 
             off_ms = int(lyr.get("sync_offset_ms", 0))
@@ -1918,7 +2122,7 @@ class UnifiedDashboard(ctk.CTk):
             d.text((pad + 340, y), "STAGE ACTIONS", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
             self._draw_pop_chips(panel, pad, y, 332, ["Music Apps First", "Music Apps Only", "All Media"], lyr.get("player_preference", "Music Apps First"), "lyr_act", px0, py0, f_chip)
-            self._draw_pop_chips(panel, pad + 340, y, inner_w - 340, ["Reset Stage Pos", "Refresh Lyrics"], "", "lyr_act", px0, py0, f_chip)
+            self._draw_pop_chips(panel, pad + 340, y, inner_w - 340, ["Center Stage", "Refresh Lyrics"], "", "lyr_act", px0, py0, f_chip)
 
         elif key == "Glow":
             self._draw_pop_toggle(panel, pad, y, "Enable Glow", self.lumn_switch_var.get(), "toggle_glow", px0, py0, f_lbl)
@@ -1927,6 +2131,13 @@ class UnifiedDashboard(ctk.CTk):
             self._draw_pop_toggle(panel, pad, y, "Chorus Energy Boost", self.chorus_boost_var.get(), "toggle_chorus_boost", px0, py0, f_lbl)
             self._draw_pop_toggle(panel, pad + 260, y, "Custom Colors", self.override_var.get(), "toggle_override", px0, py0, f_lbl)
             y += 36
+            self._draw_pop_toggle(panel, pad, y, "Chromatic Beat Flash", amb.get("chromatic_beat_flash", False), "toggle_chromatic", px0, py0, f_lbl)
+            y += 30
+            self._draw_pop_toggle(panel, pad, y, "3D Mouse & Beat Parallax", amb.get("parallax_enabled", False), "toggle_parallax", px0, py0, f_lbl)
+            y += 30
+            p_depth = float(amb.get("parallax_depth", 0.35))
+            self._draw_pop_slider(panel, pad, y, inner_w, "Parallax Depth", f"{int(round(p_depth * 100))}%", max(0.0, min(1.0, p_depth)), "parallax_depth", 0.0, 1.0, px0, py0, f_lbl, f_val)
+            y += 46
 
             gi = float(amb.get("glow_intensity", 1.35))
             self._draw_pop_slider(panel, pad, y, inner_w, "Edge Glow Intensity", f"{int(round(gi * 100))}%", max(0.0, min(1.0, gi / 3.0)), "glow_intensity", 0.0, 3.0, px0, py0, f_lbl, f_val)
@@ -1975,6 +2186,11 @@ class UnifiedDashboard(ctk.CTk):
             y = sy + 32
 
             d = ImageDraw.Draw(panel)
+            d.text((pad, y), "STYLE", font=f_sec, fill=(192, 132, 252, 220))
+            y += 18
+            y = self._draw_pop_chips(panel, pad, y, inner_w, ["Rim", "Edges", "Corners", "Sides"], amb.get("glow_style", "Rim"), "glow_style", px0, py0, f_chip) + 8
+
+            d = ImageDraw.Draw(panel)
             d.text((pad, y), "THICKNESS  &  GRADIENT", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
             thk_map = {"subtle": "Subtle", "normal": "Normal", "thick": "Thick", "immersive": "Immersive"}
@@ -2004,7 +2220,7 @@ class UnifiedDashboard(ctk.CTk):
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "BACKDROP STYLE", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
-            nx_bs = self._draw_pop_chips(panel, pad, y, inner_w, ["2-Blob Aura", "Video Reel", "Spinning Vinyl", "Music Video"], amb.get("backdrop_style", "2-Blob Aura"), "bd_style", px0, py0, f_chip)
+            nx_bs = self._draw_pop_chips(panel, pad, y, inner_w, ["2-Blob Aura", "Lyrics Cutout", "Spinning Vinyl", "Music Video"], amb.get("backdrop_style", "2-Blob Aura"), "bd_style", px0, py0, f_chip)
             y = nx_bs + 10
 
             bd_d = float(amb.get("backdrop_darkness", 0.34))
@@ -2017,12 +2233,21 @@ class UnifiedDashboard(ctk.CTk):
 
             self._draw_pop_toggle(panel, pad, y, "Show Over Fullscreen Windows", self.fs_var.get(), "toggle_fs", px0, py0, f_lbl)
             y += 32
+            self._draw_pop_toggle(panel, pad, y, "Soft Film Grain", amb.get("backdrop_film_grain", True), "toggle_grain", px0, py0, f_lbl)
+            self._draw_pop_toggle(panel, pad + 260, y, "Frosted Edge Vignette", amb.get("backdrop_frost_vignette", True), "toggle_frost", px0, py0, f_lbl)
+            y += 32
 
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "DISPLAY OUTPUT", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
             mons = ["All Displays", "Primary Display"] + [m["device"] for m in get_monitors()]
             y = self._draw_pop_chips(panel, pad, y, inner_w, mons, amb.get("target_displays", "All Displays"), "display", px0, py0, f_chip) + 12
+
+            d = ImageDraw.Draw(panel)
+            d.text((pad, y), "LYRIC MONITOR ASSIGNMENT", font=f_sec, fill=(192, 132, 252, 220))
+            y += 18
+            monitor_choices = ["Primary Display"] + [m["device"] for m in get_monitors()]
+            y = self._draw_pop_chips(panel, pad, y, inner_w, monitor_choices, lyr.get("primary_display", "Primary Display"), "lyrdisplay1", px0, py0, f_chip) + 8
 
             sp_cfg = cfg.get("spotify", {})
             sp_on = bool(sp_cfg.get("refresh_token") or sp_cfg.get("access_token"))
@@ -2042,6 +2267,9 @@ class UnifiedDashboard(ctk.CTk):
                 ("Ctrl + Shift + V", "Toggle Lyrics"),
                 ("Ctrl + Shift + B", "Cycle Backdrop"),
                 ("Ctrl + Shift + U", "Show Hub"),
+                ("Ctrl + Shift + K", "Cycle Lyric Style"),
+                ("Ctrl + Shift + O", "Mini Player Opacity"),
+                ("Ctrl + Shift + P", "Toggle Click-Through"),
             ]
             col_w = (inner_w - 14) // 2
             for bi, (hk, desc_hk) in enumerate(binds):
@@ -2055,7 +2283,7 @@ class UnifiedDashboard(ctk.CTk):
                 d = ImageDraw.Draw(panel)
                 d.text((rx + 12, ry + 7), hk, font=f_val, fill=(243, 232, 255, 250))
                 d.text((rx + 122, ry + 7), desc_hk, font=f_chip, fill=(220, 222, 236, 220))
-            y += 74
+            y += max(74, ((len(binds) + 1) // 2) * 34 + 6)
 
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "GENERAL SETTINGS", font=f_sec, fill=(192, 132, 252, 220))
@@ -2068,12 +2296,23 @@ class UnifiedDashboard(ctk.CTk):
             self._draw_pop_toggle(panel, pad + 260, y, startup_lbl, self.startup_var.get(), "toggle_startup", px0, py0, f_lbl)
             y += 34
 
+            self._draw_pop_toggle(panel, pad, y, "Fade Stage When Paused", lyr.get("fade_when_paused", False), "toggle_fade_paused", px0, py0, f_lbl)
+            y += 28
+            fade_delay = float(lyr.get("fade_delay_sec", 8.0))
+            self._draw_pop_slider(panel, pad, y, inner_w, "Pause Fade Delay", f"{fade_delay:.0f} s", (max(1.0, min(30.0, fade_delay)) - 1.0) / 29.0, "fade_delay", 1.0, 30.0, px0, py0, f_lbl, f_val)
+            y += 44
+
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "STUDIO PRESETS  &  UTILITIES", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
             cur_pr = cfg.get("active_preset", "studio")
             pr_map = {"studio": "Studio", "ambient_only": "Glow Only", "karaoke": "Karaoke", "night_mode": "Night Dim"}
             y = self._draw_pop_chips(panel, pad, y, inner_w, ["studio", "ambient_only", "karaoke", "night_mode"], cur_pr, "preset", px0, py0, f_chip, labels_map=pr_map) + 8
+            d = ImageDraw.Draw(panel)
+            d.text((pad, y), "QUICK FAVORITES", font=f_sec, fill=(192, 132, 252, 220))
+            y += 18
+            fav_actions = [f"Load Slot {i}" for i in range(1, 4)] + [f"Save Slot {i}" for i in range(1, 4)]
+            y = self._draw_pop_chips(panel, pad, y, inner_w, fav_actions, "", "favorite", px0, py0, f_chip) + 8
             y = self._draw_pop_chips(panel, pad, y, inner_w, ["Restart Engines", "Refresh Lyrics", "Reset Lyrics Pos"], "", "util", px0, py0, f_chip) + 12
 
             d = ImageDraw.Draw(panel)
@@ -2124,10 +2363,20 @@ class UnifiedDashboard(ctk.CTk):
             self._on_auto_sync_toggle()
         elif act == "toggle_duet_split":
             self._on_duet_split_toggle()
+        elif act.startswith("lyrdisplay1:"):
+            value = act.split(":", 1)[1]
+            lyr_cfg = self.cfg_mgr.config["lyrics"]
+            lyr_cfg["primary_display"] = value
+            monitors = get_monitors()
+            self.cfg_mgr.save_config()
+            self.engine.restart_lyrics()
+            self._render_popover()
         elif act == "reset_scale":
             self._on_font_scale_change(1.0)
         elif act == "reset_offset":
             self._nudge_offset(0, reset=True)
+        elif act == "reset_defaults":
+            self._reset_popover_defaults()
         elif act.startswith("font:"):
             self._on_font_change(act[5:])
         elif act.startswith("spotify:"):
@@ -2140,7 +2389,7 @@ class UnifiedDashboard(ctk.CTk):
             self._pick_lyric_text_color()
         elif act.startswith("lyr_act:"):
             sub = act[8:]
-            if sub == "Reset Stage Pos":
+            if sub in ("Reset Stage Pos", "Center Stage"):
                 self.engine.lyrics_engine.reset_position()
             elif sub == "Refresh Lyrics":
                 self.engine.lyrics_engine.force_refresh_lyrics()
@@ -2157,6 +2406,20 @@ class UnifiedDashboard(ctk.CTk):
         elif act == "toggle_override":
             self.override_var.set(not self.override_var.get())
             self._on_override_toggle()
+        elif act == "toggle_chromatic":
+            val = not self.cfg_mgr.config["ambient"].get("chromatic_beat_flash", False)
+            self.cfg_mgr.config["ambient"]["chromatic_beat_flash"] = val
+            self.cfg_mgr.save_config()
+            self.engine.lyrics_engine.set_chromatic_beat_flash(val)
+            self._render_popover()
+        elif act == "toggle_parallax":
+            val = not self.cfg_mgr.config["ambient"].get("parallax_enabled", False)
+            self.cfg_mgr.config["ambient"]["parallax_enabled"] = val
+            self.cfg_mgr.save_config()
+            depth = self.cfg_mgr.config["ambient"].get("parallax_depth", 0.35)
+            self.engine.backdrop_engine.set_parallax(val, depth)
+            self.engine.lyrics_engine.set_parallax(val, depth)
+            self._render_popover()
         elif act.startswith("pick_cidx:"):
             self._pick_custom_color_idx(int(act[10:]))
         elif act == "add_color":
@@ -2175,6 +2438,12 @@ class UnifiedDashboard(ctk.CTk):
             self._on_anim_change(act[5:])
         elif act.startswith("display:"):
             self._on_display_change(act[8:])
+        elif act.startswith("glow_style:"):
+            val = act[11:]
+            self.cfg_mgr.config["ambient"]["glow_style"] = val
+            self.cfg_mgr.save_config()
+            self.engine.ambient_engine.set_glow_style(val)
+            self._render_popover()
         elif act.startswith("bd_mode:"):
             self._on_backdrop_mode_change(act[8:])
         elif act.startswith("bd_style:"):
@@ -2182,6 +2451,24 @@ class UnifiedDashboard(ctk.CTk):
         elif act == "toggle_fs":
             self.fs_var.set(not self.fs_var.get())
             self._on_fs_toggle()
+        elif act == "toggle_grain":
+            val = not self.cfg_mgr.config["ambient"].get("backdrop_film_grain", True)
+            self.cfg_mgr.config["ambient"]["backdrop_film_grain"] = val
+            self.cfg_mgr.save_config()
+            self.engine.backdrop_engine.set_film_grain(val)
+            self._render_popover()
+        elif act == "toggle_frost":
+            val = not self.cfg_mgr.config["ambient"].get("backdrop_frost_vignette", True)
+            self.cfg_mgr.config["ambient"]["backdrop_frost_vignette"] = val
+            self.cfg_mgr.save_config()
+            self.engine.backdrop_engine.set_frost_vignette(val)
+            self._render_popover()
+        elif act == "toggle_fade_paused":
+            val = not self.cfg_mgr.config["lyrics"].get("fade_when_paused", False)
+            self.cfg_mgr.config["lyrics"]["fade_when_paused"] = val
+            self.cfg_mgr.save_config()
+            self.engine.lyrics_engine.set_fade_when_paused(val)
+            self._render_popover()
         elif act == "toggle_master":
             self._toggle_master_power()
         elif act == "toggle_tray":
@@ -2195,6 +2482,8 @@ class UnifiedDashboard(ctk.CTk):
             self._on_startup_toggle()
         elif act.startswith("preset:"):
             self._apply_preset_key(act[7:])
+        elif act.startswith("favorite:"):
+            self._handle_quick_favorite(act[9:])
         elif act.startswith("util:"):
             u = act[5:]
             if u == "Restart Engines":
@@ -2265,14 +2554,19 @@ class UnifiedDashboard(ctk.CTk):
         self._render_sticky_header()
 
     def _periodic_status_check(self):
-        l_status = self.engine.get_lyrics_status()
-        amb_on = self.engine.is_ambient_active()
-        lyr_on = self.engine.is_lyrics_active()
-        self.canvas.itemconfig(
-            self.status_txt_item,
-            text=f"Edge Light: {'On' if amb_on else 'Off'}  •  Lyrics: {l_status if lyr_on else 'Off'}"
-        )
+        if time.monotonic() >= getattr(self, "_toast_until", 0.0):
+            l_status = self.engine.get_lyrics_status()
+            amb_on = self.engine.is_ambient_active()
+            lyr_on = self.engine.is_lyrics_active()
+            self.canvas.itemconfig(
+                self.status_txt_item,
+                text=f"Edge Light: {'On' if amb_on else 'Off'}  •  Lyrics: {l_status if lyr_on else 'Off'}"
+            )
         self.after(1000, self._periodic_status_check)
+
+    def _show_status_toast(self, message: str):
+        self._toast_until = time.monotonic() + 1.8
+        self.canvas.itemconfig(self.status_txt_item, text=message)
 
     def _toggle_lock(self):
         val = not self.click_through_var.get()
@@ -2280,6 +2574,7 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.config["lyrics"]["click_through"] = val
         self.cfg_mgr.save_config()
         self.engine.lyrics_engine.set_click_through(val)
+        self._show_status_toast(f"Click-through {'enabled' if val else 'disabled'}")
         self._render_hero_stage()
         self._render_sticky_header()
 
@@ -2317,6 +2612,7 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.config["lyrics"]["click_through"] = val
         self.cfg_mgr.save_config()
         self.engine.lyrics_engine.set_click_through(val)
+        self._show_status_toast(f"Click-through {'enabled' if val else 'disabled'}")
         self._render_hero_stage()
         self._render_sticky_header()
 
@@ -2330,7 +2626,7 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.apply_preset(key)
         cfg = self.cfg_mgr.config
         st = cfg["lyrics"].get("style", "Ship")
-        if st not in STYLE_META:
+        if st not in self.style_meta:
             st = "Native Design" if st == "Apple Design" else "Ship"
             cfg["lyrics"]["style"] = st
         self.master_switch_var.set(cfg.get("master_enabled", True))
@@ -2341,6 +2637,68 @@ class UnifiedDashboard(ctk.CTk):
         self._render_hero_stage()
         self._render_all_cards()
         self._render_sticky_header()
+
+    def _handle_quick_favorite(self, action: str):
+        parts = action.rsplit(" ", 1)
+        if len(parts) != 2 or not parts[1].isdigit():
+            return
+        slot = int(parts[1]) - 1
+        if slot not in range(3):
+            return
+        if parts[0] == "Save Slot":
+            favorites = self.cfg_mgr.config["system"].setdefault("quick_favorites", [None, None, None])
+            while len(favorites) < 3:
+                favorites.append(None)
+            favorites[slot] = {
+                "ambient": deepcopy(self.cfg_mgr.config["ambient"]),
+                "lyrics": deepcopy(self.cfg_mgr.config["lyrics"]),
+                "master_enabled": self.cfg_mgr.config.get("master_enabled", True),
+                "ambient_enabled": self.cfg_mgr.config.get("ambient_enabled", True),
+                "lyrics_enabled": self.cfg_mgr.config.get("lyrics_enabled", True),
+            }
+            self.cfg_mgr.save_config()
+            self._render_popover()
+            return
+        favorites = self.cfg_mgr.config["system"].get("quick_favorites", [])
+        if slot >= len(favorites) or not isinstance(favorites[slot], dict):
+            return
+        favorite = favorites[slot]
+        old_display = self.cfg_mgr.config["lyrics"].get("primary_display", "Primary Display")
+        was_lyrics_active = self.engine.is_lyrics_active()
+        self.cfg_mgr.config["ambient"] = deepcopy(favorite.get("ambient", DEFAULT_CONFIG["ambient"]))
+        self.cfg_mgr.config["lyrics"] = deepcopy(favorite.get("lyrics", DEFAULT_CONFIG["lyrics"]))
+        for key in ("master_enabled", "ambient_enabled", "lyrics_enabled"):
+            self.cfg_mgr.config[key] = bool(favorite.get(key, DEFAULT_CONFIG[key]))
+        self.cfg_mgr.save_config()
+        self.master_switch_var.set(self.cfg_mgr.config["master_enabled"])
+        self.lumn_switch_var.set(self.cfg_mgr.config["ambient_enabled"])
+        self.verci_switch_var.set(self.cfg_mgr.config["lyrics_enabled"])
+        self.engine.ambient_engine.reload_from_config()
+        self.engine.backdrop_engine.reload_from_config()
+        self.engine.lyrics_engine.reload_from_config()
+        self.engine.sync_state(self.master_switch_var.get(), self.lumn_switch_var.get(), self.verci_switch_var.get())
+        if (was_lyrics_active and self.master_switch_var.get() and self.verci_switch_var.get()
+                and old_display != self.cfg_mgr.config["lyrics"].get("primary_display", "Primary Display")):
+            self.engine.restart_lyrics()
+        self._sync_ui_from_config()
+
+    def _cycle_lyric_style(self):
+        options = STYLE_OPTIONS
+        current = self.cfg_mgr.config["lyrics"].get("style", options[0])
+        try:
+            index = options.index(current)
+        except ValueError:
+            index = -1
+        style = options[(index + 1) % len(options)]
+        self.cfg_mgr.config["lyrics"]["style"] = style
+        self.cfg_mgr.save_config()
+        self.engine.lyrics_engine.set_style(style)
+        self._render_hero_stage()
+        self._render_all_cards()
+
+    def _toggle_mini_opacity(self):
+        if getattr(self, "_mini_pill", None):
+            self._mini_pill._trigger_hit("opacity")
 
     def _on_lumn_toggle(self):
         val = self.lumn_switch_var.get()
@@ -2385,8 +2743,39 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.config["ambient"]["backdrop_style"] = val
         self.cfg_mgr.save_config()
         self.engine.backdrop_engine.set_backdrop_style(val)
+        self.engine.lyrics_engine._dirty_style = True
         if val == "Music Video" and hasattr(self.media_mon, "refresh_music_video"):
             self.media_mon.refresh_music_video()
+
+    def _reset_popover_defaults(self):
+        section = self._active_popover
+        if section == "Lyrics":
+            old_display = self.cfg_mgr.config["lyrics"].get("primary_display", "Primary Display")
+            self.cfg_mgr.config["lyrics"] = deepcopy(DEFAULT_CONFIG["lyrics"])
+            self.auto_sync_var.set(DEFAULT_CONFIG["lyrics"]["auto_sync_colors"])
+            self.duet_split_var.set(DEFAULT_CONFIG["lyrics"]["duet_split"])
+            self.click_through_var.set(DEFAULT_CONFIG["lyrics"]["click_through"])
+            self.engine.lyrics_engine.reload_from_config()
+            if old_display != DEFAULT_CONFIG["lyrics"]["primary_display"]:
+                self.engine.restart_lyrics()
+        elif section in ("Glow", "Screen"):
+            self.cfg_mgr.config["ambient"] = deepcopy(DEFAULT_CONFIG["ambient"])
+            amb = self.cfg_mgr.config["ambient"]
+            self.override_var.set(amb["override_album_color"])
+            self.audio_react_var.set(amb["audio_reactive"])
+            self.chorus_boost_var.set(amb["chorus_boost"])
+            self.fs_var.set(amb["show_over_fullscreen"])
+            self.engine.ambient_engine.reload_from_config()
+            self.engine.backdrop_engine.reload_from_config()
+            self.engine.lyrics_engine.reload_from_config()
+            if amb["album_backdrop"] == "Off":
+                self.engine.stop_backdrop()
+            elif self.master_switch_var.get():
+                self.engine.start_backdrop()
+        else:
+            return
+        self.cfg_mgr.save_config()
+        self._render_popover()
 
     def _set_lyric_text_color(self, hex_color: str):
         hx = (hex_color or "#FFFFFF").strip().upper()

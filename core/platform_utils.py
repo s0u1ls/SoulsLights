@@ -151,11 +151,19 @@ def get_lyric_font_paths(font_style: str) -> dict:
         reg_p = find_font_file(r_cands) or find_font_file(("segoeui.ttf", "arial.ttf")) or bold_p
         mono_p = find_font_file(("consola.ttf", "courbd.ttf", "cour.ttf")) or bold_p
         emoji_p = find_font_file(("seguiemj.ttf",))
+    if IS_MAC:
+        serif_p = find_font_file(("Georgia Bold.ttf", "Times New Roman Bold.ttf", "Georgia.ttf", "Times New Roman.ttf")) or bold_p
+        black_p = find_font_file(("Arial Black.ttf", "HelveticaNeue.ttc", "Arial Bold.ttf")) or bold_p
+    else:
+        serif_p = find_font_file(("georgiab.ttf", "timesbd.ttf", "georgia.ttf", "times.ttf")) or bold_p
+        black_p = find_font_file(("ariblk.ttf", "seguibl.ttf", "arialbd.ttf")) or bold_p
     return {
         "bold": bold_p,
         "reg": reg_p,
         "mono": mono_p,
         "emoji": emoji_p,
+        "serif": serif_p,
+        "black": black_p,
     }
 
 

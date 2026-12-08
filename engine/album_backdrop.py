@@ -10,7 +10,7 @@ import traceback
 import urllib.request
 from PIL import Image, ImageDraw, ImageFilter, ImageEnhance, ImageChops
 
-from core.platform_utils import IS_MAC, IS_WIN, get_app_data_dir, get_monitors
+from core.platform_utils import IS_MAC, IS_WIN, get_app_data_dir, get_monitors, get_cursor_pos
 
 try:
     import certifi
@@ -348,7 +348,7 @@ def _make_radial_blob(w: int, h: int, rgb: tuple, power: float = 1.85) -> Image.
 
 
 class AlbumBackdropEngine:
-    """Renders a 60 FPS darkened 2-blob, Video Reel, or Music Video animated backdrop underneath ambient light & lyrics."""
+    """Renders 2-blob, full-cover album, or Music Video backdrops beneath the overlays."""
 
     SRC_W = 960
     SRC_H = 540
@@ -361,11 +361,17 @@ class AlbumBackdropEngine:
         self._hwnds = []
 
         self.mode = "Desktop Layer"       # Desktop Layer, Cinema Stage, Off
-        self.backdrop_style = "2-Blob Aura"  # 2-Blob Aura, Video Reel, Music Video
+        self.backdrop_style = "2-Blob Aura"  # 2-Blob Aura, Lyrics Cutout, Music Video
         self.darkness = 0.34              # 0.15 .. 1.0 (brightness multiplier)
         self.blur_radius = 7.5            # 0.0 (sharp) .. 12.0 (soft)
         self.target_displays = "All Displays"
         self.show_over_fullscreen = True
+        self.film_grain_enabled = True
+        self.frost_vignette_enabled = True
+        self.parallax_enabled = False
+        self.parallax_depth = 0.35
+        self._parallax_x = 0.0
+        self._parallax_y = 0.0
         self.audio_reactive = True
         self.chorus_boost = True
         self.energy_boost = 0.0
@@ -397,7 +403,7 @@ class AlbumBackdropEngine:
         self._vinyl_omega = 0.0
         self._tonearm_u = 0.0
 
-        # Pre-baked animated cover art + 2 matching luminous blobs + Video Reel light-leak & grain
+        # Pre-baked animated cover art, matching luminous blobs, light-leak, and grain
         self._base_bg = None
         self._blob_base = None
         self._cover_src = None
@@ -434,7 +440,10 @@ class AlbumBackdropEngine:
                 tmp_p = out_p + ".part"
                 req = urllib.request.Request(url, headers={"User-Agent": "SoulsLights/2.3"})
                 with urllib.request.urlopen(req, timeout=20.0, context=_MV_SSL_CTX) as r, open(tmp_p, "wb") as f:
-                    while self.running and gen == self._mv_gen:
+                    # Media metadata can arrive just before the backdrop window starts.
+                    # Keep the download tied to the track generation, not window state,
+                    # so a fast startup cannot leave a zero-byte cached video behind.
+                    while gen == self._mv_gen:
                         chunk = r.read(65536)
                         if not chunk:
                             break
@@ -530,7 +539,7 @@ class AlbumBackdropEngine:
         return Image.merge("RGB", (vig, vig, vig))
 
     def _build_grain_tex(self):
-        """Pre-bakes subtle deterministic film grain for Video Reel mode."""
+        """Pre-bakes subtle deterministic film grain for full-cover album scenes."""
         import random
         rng = random.Random(42)
         buf = bytearray(self.SRC_W * self.SRC_H * 3)
@@ -548,6 +557,8 @@ class AlbumBackdropEngine:
         with self._lock:
             new_mode = str(a.get("album_backdrop", "Desktop Layer"))
             new_style = str(a.get("backdrop_style", "2-Blob Aura"))
+            if new_style == "Video Reel":
+                new_style = "Lyrics Cutout"
             new_dark = max(0.12, min(1.0, float(a.get("backdrop_darkness", 0.34))))
             new_blur = max(0.0, min(12.0, float(a.get("backdrop_blur", 7.5))))
             new_disp = str(a.get("target_displays", "All Displays"))
@@ -563,6 +574,10 @@ class AlbumBackdropEngine:
             self.blur_radius = new_blur
             self.target_displays = new_disp
             self.show_over_fullscreen = bool(a.get("show_over_fullscreen", True))
+            self.film_grain_enabled = bool(a.get("backdrop_film_grain", True))
+            self.frost_vignette_enabled = bool(a.get("backdrop_frost_vignette", True))
+            self.parallax_enabled = bool(a.get("parallax_enabled", False))
+            self.parallax_depth = max(0.0, min(1.0, float(a.get("parallax_depth", 0.35))))
             self.audio_reactive = bool(a.get("audio_reactive", True))
             self.chorus_boost = bool(a.get("chorus_boost", True))
 
@@ -589,6 +604,20 @@ class AlbumBackdropEngine:
         with self._lock:
             self.blur_radius = max(0.0, min(12.0, float(val)))
             self._dirty_art = True
+
+    def set_film_grain(self, enabled: bool):
+        with self._lock:
+            self.film_grain_enabled = bool(enabled)
+
+    def set_frost_vignette(self, enabled: bool):
+        with self._lock:
+            self.frost_vignette_enabled = bool(enabled)
+
+    def set_parallax(self, enabled: bool, depth=None):
+        with self._lock:
+            self.parallax_enabled = bool(enabled)
+            if depth is not None:
+                self.parallax_depth = max(0.0, min(1.0, float(depth)))
 
     def set_target_displays(self, target: str):
         with self._lock:
@@ -618,11 +647,20 @@ class AlbumBackdropEngine:
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=1.5)
         self.running = True
+        with self._lock:
+            pending_mv = (self._mv_url, self._mv_gen)
+        if pending_mv[0]:
+            with self._mv_frame_lock:
+                needs_decoder = self._mv_decoder is None
+            if needs_decoder:
+                threading.Thread(target=self._download_mv_worker, args=pending_mv, daemon=True).start()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
 
     def stop(self):
         self.running = False
+        with self._lock:
+            self._mv_gen += 1
         if IS_WIN:
             for hwnd in list(self._hwnds):
                 try:
@@ -644,7 +682,7 @@ class AlbumBackdropEngine:
         return matched or all_mons[:1]
 
     def _rebuild_blurred_art_canvases(self, thumb_img, colors, darkness: float, blur_radius: float = 7.5):
-        """Precomputes an oversized album cover + 2 matching luminous blobs + Video Reel light-leak once per song."""
+        """Precomputes an oversized album cover, matching blobs, and edge light-leak once per song."""
         c1 = _hex_to_rgb(colors[0] if colors else "#6366F1", (99, 102, 241))
         c2 = _hex_to_rgb(colors[1] if len(colors) > 1 else "#EC4899", (236, 72, 153))
 
@@ -708,7 +746,7 @@ class AlbumBackdropEngine:
         rgb2 = _tune_blob_rgb(c2, blob_lum * 0.96, 1.54)
         self._blob_1 = _make_radial_blob(388, 336, rgb1, power=1.58)
         self._blob_2 = _make_radial_blob(372, 372, rgb2, power=1.62)
-        # Subtle edge light-leak sprite for Video Reel mode
+        # Subtle edge light-leak sprite for full-cover album scenes
         leak_rgb = _tune_blob_rgb(c1, max(0.14, min(0.42, darkness * 0.48)), 1.25)
         self._reel_leak = _make_radial_blob(420, 280, leak_rgb, power=2.3)
 
@@ -809,10 +847,10 @@ class AlbumBackdropEngine:
         lum = max(0.62, min(1.0, 0.48 + darkness * 0.60 + bloom * 0.10))
         fr = ImageEnhance.Brightness(fr).enhance(lum)
         fr = ImageEnhance.Color(fr).enhance(1.16)
-        return ImageChops.multiply(fr, self._mv_vig_mul)
+        return ImageChops.multiply(fr, self._mv_vig_mul) if self.frost_vignette_enabled else fr
 
-    def _render_anim_frame(self, t_anim: float, peak: float = 0.0, bloom: float = 0.0, style: str = "2-Blob Aura", darkness: float = 0.34, blur_r: float = 7.5):
-        """Composites 2 fluid blobs, Spotify-style Video Reel, or live Music Video behind lyrics."""
+    def _render_anim_frame(self, t_anim: float, peak: float = 0.0, bloom: float = 0.0, style: str = "2-Blob Aura", darkness: float = 0.34, blur_r: float = 7.5, parallax_x: float = 0.0, parallax_y: float = 0.0, parallax_depth: float = 0.35):
+        """Composites 2 fluid blobs, the Lyrics Cutout scene, or a live Music Video behind lyrics."""
         if style == "Music Video":
             mv_raw = None
             with self._mv_frame_lock:
@@ -860,11 +898,11 @@ class AlbumBackdropEngine:
                 td.line([(piv_x, piv_y), (hx, hy)], fill=(255, 255, 255, 200), width=1)
                 td.rounded_rectangle([hx - 6, hy - 4, hx + 6, hy + 8], radius=2, fill=(32, 36, 46, 250), outline=(235, 240, 250, 220), width=1)
                 scene = rgba_sc.convert("RGB")
-            return ImageChops.multiply(scene, self._vig_mul)
+            return ImageChops.multiply(scene, self._vig_mul) if self.frost_vignette_enabled else scene
 
-        is_reel = (style in ("Video Reel", "Music Video"))
+        is_reel = (style in ("Lyrics Cutout", "Music Video"))
 
-        # Animate the album cover with slow Ken-Burns pan + beat-reactive zoom (stronger ping-pong reel loop in Video Reel mode)
+        # Animate the album cover with a slow pan and beat-reactive zoom.
         if self._cover_src is not None:
             cw, ch = self._cover_src.size
             if is_reel:
@@ -875,8 +913,10 @@ class AlbumBackdropEngine:
                 win_h = max(204, min(ch - 4, int(self.SRC_H * zoom_k)))
                 max_ox = max(1, cw - win_w)
                 max_oy = max(1, ch - win_h)
-                ox = int(max_ox * (0.5 + 0.48 * math.sin(t_anim * 0.52)))
-                oy = int(max_oy * (0.5 + 0.46 * math.cos(t_anim * 0.39)))
+                ox = int(max_ox * (0.5 + 0.48 * math.sin(t_anim * 0.52) + parallax_x * parallax_depth * 0.12))
+                oy = int(max_oy * (0.5 + 0.46 * math.cos(t_anim * 0.39) + parallax_y * parallax_depth * 0.12))
+                ox = max(0, min(max_ox, ox))
+                oy = max(0, min(max_oy, oy))
                 base = self._cover_src.crop((ox, oy, ox + win_w, oy + win_h)).resize(
                     (self.SRC_W, self.SRC_H), Image.Resampling.BILINEAR
                 )
@@ -886,8 +926,10 @@ class AlbumBackdropEngine:
                 win_h = max(224, min(ch - 4, int(self.SRC_H * zoom_k)))
                 max_ox = max(1, cw - win_w)
                 max_oy = max(1, ch - win_h)
-                ox = int(max_ox * (0.5 + 0.45 * math.sin(t_anim * 0.22)))
-                oy = int(max_oy * (0.5 + 0.45 * math.cos(t_anim * 0.17)))
+                ox = int(max_ox * (0.5 + 0.45 * math.sin(t_anim * 0.22) + parallax_x * parallax_depth * 0.12))
+                oy = int(max_oy * (0.5 + 0.45 * math.cos(t_anim * 0.17) + parallax_y * parallax_depth * 0.12))
+                ox = max(0, min(max_ox, ox))
+                oy = max(0, min(max_oy, oy))
                 base = self._cover_src.crop((ox, oy, ox + win_w, oy + win_h)).resize(
                     (self.SRC_W, self.SRC_H), Image.Resampling.BILINEAR
                 )
@@ -903,14 +945,16 @@ class AlbumBackdropEngine:
                 self._tmp_a.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
                 self._tmp_a.paste(self._reel_leak, (lx - self._reel_leak.width // 2, ly - self._reel_leak.height // 2))
                 scene = ImageChops.screen(scene, self._tmp_a)
-            if self._grain_tex is not None:
+            if self.film_grain_enabled and self._grain_tex is not None:
                 scene = ImageChops.screen(scene, self._grain_tex)
-            return ImageChops.multiply(scene, self._vig_mul)
+            if style == "Lyrics Cutout":
+                scene = ImageChops.multiply(scene, Image.new("RGB", (self.SRC_W, self.SRC_H), (190, 190, 190)))
+            return ImageChops.multiply(scene, self._vig_mul) if self.frost_vignette_enabled else scene
 
         if self._blob_1 is None or self._blob_2 is None:
-            return ImageChops.multiply(base, self._vig_mul)
+            return ImageChops.multiply(base, self._vig_mul) if self.frost_vignette_enabled else base
 
-        # 2-Blob Aura renders twin glowing plasma globes over deep velvet bokeh (distinct from full-cover Video Reel)
+        # 2-Blob Aura renders twin glowing plasma globes over deep velvet bokeh.
         blob_bg = self._blob_base if self._blob_base is not None else base
         scale1 = 0.96 + 0.12 * math.sin(t_anim * 0.55) + min(0.14, bloom * 0.14)
         scale2 = 0.96 + 0.12 * math.cos(t_anim * 0.47 + 1.1) + min(0.14, bloom * 0.14)
@@ -937,7 +981,7 @@ class AlbumBackdropEngine:
 
         scene = ImageChops.screen(blob_bg, self._tmp_a)
         scene = ImageChops.screen(scene, self._tmp_b)
-        return ImageChops.multiply(scene, self._vig_mul)
+        return ImageChops.multiply(scene, self._vig_mul) if self.frost_vignette_enabled else scene
 
     def _run_loop(self):
         enable_high_res_timer()
@@ -1007,6 +1051,8 @@ class AlbumBackdropEngine:
                     is_playing = self._is_playing
                     audio_on = self.audio_reactive
                     e_boost = self.energy_boost if self.chorus_boost else 0.0
+                    parallax_on = self.parallax_enabled
+                    parallax_depth = self.parallax_depth
                     if rebuild_mons:
                         new_mons = self._select_monitors()
 
@@ -1054,6 +1100,20 @@ class AlbumBackdropEngine:
                     bloom = min(1.0, bloom + e_boost * 0.36)
                 anim_t += dt * ((1.0 + bloom * 0.9 + e_boost * 0.35) if is_playing else 0.25)
 
+                if parallax_on and overlays:
+                    cursor_x, cursor_y = get_cursor_pos()
+                    pmon = overlays[0]["mon"]
+                    half_w = max(1.0, pmon["w"] * 0.5)
+                    half_h = max(1.0, pmon["h"] * 0.5)
+                    target_px = max(-1.0, min(1.0, (cursor_x - (pmon["x"] + half_w)) / half_w))
+                    target_py = max(-1.0, min(1.0, (cursor_y - (pmon["y"] + half_h)) / half_h))
+                    target_px = max(-1.0, min(1.0, target_px * 0.82 + math.sin(anim_t * 0.42) * bloom * 0.18))
+                    target_py = max(-1.0, min(1.0, target_py * 0.82 + math.cos(anim_t * 0.37) * bloom * 0.18))
+                else:
+                    target_px = target_py = 0.0
+                self._parallax_x += (target_px - self._parallax_x) * min(1.0, dt * 3.2)
+                self._parallax_y += (target_py - self._parallax_y) * min(1.0, dt * 3.2)
+
                 target_omega = (0.95 + bloom * 0.35) if (is_playing and style_str == "Spinning Vinyl") else 0.0
                 if target_omega > self._vinyl_omega:
                     self._vinyl_omega = min(target_omega, self._vinyl_omega + dt * 2.2)
@@ -1074,9 +1134,9 @@ class AlbumBackdropEngine:
                             mv_raw = self._mv_frame
                         frame_rgb = self._process_mv_frame(mv_raw, bloom, darkness, blur_r)
                     else:
-                        frame_rgb = (self._render_anim_frame(anim_t, peak, bloom, style_str, darkness, blur_r) or dark_bg) if has_media else dark_bg
+                        frame_rgb = (self._render_anim_frame(anim_t, peak, bloom, style_str, darkness, blur_r, self._parallax_x, self._parallax_y, parallax_depth) or dark_bg) if has_media else dark_bg
                 else:
-                    frame_rgb = (self._render_anim_frame(anim_t, peak, bloom, style_str, darkness, blur_r) or dark_bg) if has_media else dark_bg
+                    frame_rgb = (self._render_anim_frame(anim_t, peak, bloom, style_str, darkness, blur_r, self._parallax_x, self._parallax_y, parallax_depth) or dark_bg) if has_media else dark_bg
 
                 if self._xfer_u < 1.0 and self._prev_frame is not None:
                     self._xfer_u = min(1.0, self._xfer_u + dt * 1.35)
