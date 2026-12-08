@@ -53,7 +53,6 @@ from core.licensing import LicenseManager
 from ui.activation_window import ActivationWindow
 from ui.dashboard import UnifiedDashboard
 from ui.tray import SystemTrayManager
-from ui.mode_picker import choose_visual_mode
 
 _MUTEX_NAME = "Local\\SoulsLights.SingleInstance"
 _SHOW_EVENT_NAME = "Local\\SoulsLights.ShowWindow"
@@ -226,21 +225,8 @@ def main():
             pass
 
     try:
-        visual_mode = "soulslights"
-        if not start_minimized:
-            visual_mode = choose_visual_mode()
-
         config_mgr = ConfigManager()
-        config_mgr.config["experience_mode"] = visual_mode
         lyrics_cfg = config_mgr.config["lyrics"]
-        if visual_mode == "needle":
-            lyrics_cfg["soulslights_style"] = lyrics_cfg.get("soulslights_style", lyrics_cfg.get("style", "Fisheye Visual"))
-            lyrics_cfg["dual_visualizations"] = True
-            lyrics_cfg["style"] = lyrics_cfg.get("needle_primary_style", "Bloom")
-            lyrics_cfg["secondary_style"] = "Karaoke"
-        else:
-            lyrics_cfg["dual_visualizations"] = False
-            lyrics_cfg["style"] = lyrics_cfg.get("soulslights_style", lyrics_cfg.get("style", "Fisheye Visual"))
         # Token activation gate temporarily disabled — load straight into app
         # license_mgr = LicenseManager(config_mgr)
         # if not license_mgr.is_activated():
@@ -254,6 +240,42 @@ def main():
         pref = config_mgr.config.get("lyrics", {}).get("player_preference", "Music Apps First")
         media_mon = MediaMonitor(player_preference=pref, config_manager=config_mgr)
         engine_ctrl = EngineController(config_mgr, media_mon)
+
+        def _live_heartbeat_loop():
+            import json as _json, urllib.request as _ureq
+            from core.licensing import get_machine_id
+            from core.version import APP_VERSION, DEFAULT_TOKEN_API_URL
+            api_base = (config_mgr.config.get("token_api_url") or DEFAULT_TOKEN_API_URL or "").strip().rstrip("/")
+            if not api_base:
+                return
+            mid = get_machine_id()
+            while running_flag[0]:
+                try:
+                    info = media_mon.get_current_track() if hasattr(media_mon, "get_current_track") else {}
+                    info = info or {}
+                    style = config_mgr.config.get("lyrics", {}).get("style", "")
+                    payload = _json.dumps({
+                        "machine_id": mid,
+                        "track": str(info.get("title") or info.get("track") or "")[:120],
+                        "artist": str(info.get("artist") or "")[:120],
+                        "style": str(style)[:60],
+                        "version": APP_VERSION,
+                    }).encode("utf-8")
+                    req = _ureq.Request(
+                        api_base + "/api/track/heartbeat",
+                        data=payload,
+                        headers={"Content-Type": "application/json", "User-Agent": f"SoulsLights/{APP_VERSION}"},
+                        method="POST",
+                    )
+                    _ureq.urlopen(req, timeout=5).close()
+                except Exception:
+                    pass
+                for _ in range(30):
+                    if not running_flag[0]:
+                        return
+                    time.sleep(1)
+
+        threading.Thread(target=_live_heartbeat_loop, daemon=True).start()
 
         def clean_exit():
             running_flag[0] = False

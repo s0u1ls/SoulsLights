@@ -68,6 +68,28 @@ export default {
       return json({ ok: true, revoked: false });
     }
 
+    if (url.pathname === "/api/track/heartbeat" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      const mid = String(body.machine_id || ip || "unknown").slice(0, 64);
+      const nowMs = Date.now();
+      const sessions = JSON.parse((await kv.get("live_sessions")) || "{}");
+      for (const [k, v] of Object.entries(sessions)) {
+        if (!v || (nowMs - (v.last_seen_ms || 0)) > 90000) delete sessions[k];
+      }
+      sessions[mid] = {
+        machine_id: mid,
+        track: String(body.track || "").slice(0, 120),
+        artist: String(body.artist || "").slice(0, 120),
+        style: String(body.style || "").slice(0, 60),
+        version: String(body.version || "").slice(0, 20),
+        ip,
+        last_seen: now,
+        last_seen_ms: nowMs,
+      };
+      await kv.put("live_sessions", JSON.stringify(sessions));
+      return json({ ok: true });
+    }
+
     if (url.pathname === "/api/activate" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
       const tok = String(body.token || "").trim().toUpperCase();
@@ -110,6 +132,11 @@ export default {
       const total_visits = Number((await kv.get("total_visits")) || String(visits.length));
       const win_downloads = Number((await kv.get("win_downloads")) || "0");
       const mac_downloads = Number((await kv.get("mac_downloads")) || "0");
+      const nowMs = Date.now();
+      const rawSessions = JSON.parse((await kv.get("live_sessions")) || "{}");
+      const live_sessions = Object.values(rawSessions)
+        .filter((s) => s && (nowMs - (s.last_seen_ms || 0)) <= 90000)
+        .sort((a, b) => (b.last_seen_ms || 0) - (a.last_seen_ms || 0));
       return json({
         ok: true,
         summary: {
@@ -118,12 +145,13 @@ export default {
           win_downloads,
           mac_downloads,
           total_downloads: win_downloads + mac_downloads,
+          live_users: live_sessions.length,
           tokens_total: tokens.length,
           tokens_used: tokens.filter((t) => t.used && !t.is_master).length,
           tokens_unused: tokens.filter((t) => !t.used && !t.revoked && !t.is_master).length,
           tokens_revoked: tokens.filter((t) => t.revoked).length,
         },
-        tokens, visits, downloads,
+        tokens, visits, downloads, live_sessions,
       });
     }
 

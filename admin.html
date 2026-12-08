@@ -70,10 +70,24 @@
 
     <div id="dashView" style="display:none">
       <div class="kpis">
+        <div class="card kpi"><div class="lbl">Live App Users</div><div class="val" id="kLive" style="color:#4ade80">0</div><div class="hint">Active in last 90s</div></div>
         <div class="card kpi"><div class="lbl">Website Visits</div><div class="val" id="kVisits">0</div><div class="hint" id="kUniq">0 unique IPs</div></div>
         <div class="card kpi"><div class="lbl">Total Downloads</div><div class="val" id="kDls">0</div><div class="hint" id="kDlBreak">0 EXE • 0 DMG</div></div>
         <div class="card kpi"><div class="lbl">Tokens Used</div><div class="val" id="kUsed">0</div><div class="hint" id="kTokTot">0 unused • 0 revoked</div></div>
         <div class="card kpi"><div class="lbl">Master Token</div><div class="val" style="font-family:monospace">7282</div><div class="hint">Unlimited activations</div></div>
+      </div>
+
+      <div class="card">
+        <div class="toolbar">
+          <h2 style="font-size:16px; margin:0">Live Listeners (Active Now)</h2>
+          <button class="btn sm" onclick="loadStats()">↻ Refresh</button>
+        </div>
+        <div class="scroll" style="max-height:240px">
+          <table>
+            <thead><tr><th>Listening To</th><th>Style</th><th>Device</th><th>Last Seen</th></tr></thead>
+            <tbody id="liveBody"></tbody>
+          </table>
+        </div>
       </div>
 
       <div class="card">
@@ -179,6 +193,7 @@ async function loadStats(){
   statsData = await r.json();
   if(!statsData.ok) return;
   const s = statsData.summary;
+  document.getElementById("kLive").textContent = s.live_users ?? 0;
   document.getElementById("kVisits").textContent = s.total_visits;
   document.getElementById("kUniq").textContent = `${s.unique_visitors} unique IPs`;
   document.getElementById("kDls").textContent = s.total_downloads;
@@ -229,6 +244,14 @@ function renderTokens(){
 
 function renderLogs(){
   if(!statsData) return;
+  const live = statsData.live_sessions || [];
+  document.getElementById("liveBody").innerHTML = live.length
+    ? live.map(l => {
+        const song = l.track ? `<b>${esc(l.track)}</b>${l.artist ? ` <span style="color:var(--muted)">— ${esc(l.artist)}</span>` : ""}` : `<span style="color:var(--muted)">Idle / No track</span>`;
+        const ago = l.last_seen_ms ? `${Math.max(0, Math.round((Date.now() - l.last_seen_ms) / 1000))}s ago` : esc(l.last_seen);
+        return `<tr><td>${song}</td><td>${esc(l.style || "—")}</td><td style="font-family:monospace">${esc((l.machine_id||"").slice(0,12))}</td><td>${ago}</td></tr>`;
+      }).join("")
+    : `<tr><td colspan="4" style="color:var(--muted); text-align:center">No active listeners right now</td></tr>`;
   document.getElementById("visBody").innerHTML = (statsData.visits || []).map(v =>
     `<tr><td>${esc(v.ts)}</td><td>${esc(v.ip)}</td><td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(v.page)} • ${esc(v.user_agent)}</td></tr>`
   ).join("");
