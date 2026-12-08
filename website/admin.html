@@ -77,12 +77,19 @@
         <div class="card kpi"><div class="lbl">Master Token</div><div class="val" style="font-family:monospace">7282</div><div class="hint">Unlimited activations</div></div>
       </div>
 
-      <div class="card">
+      <div class="tabs" id="mainTabs" style="margin-bottom:16px">
+        <button class="tab active" onclick="switchSection('live', this)">Live Listeners</button>
+        <button class="tab" onclick="switchSection('tokens', this)">Activation Tokens</button>
+        <button class="tab" onclick="switchSection('visitors', this)">Website Visitors</button>
+        <button class="tab" onclick="switchSection('downloads', this)">Downloads</button>
+      </div>
+
+      <div class="card section-panel" id="panelLive">
         <div class="toolbar">
           <h2 style="font-size:16px; margin:0">Live Listeners (Active Now)</h2>
           <button class="btn sm" onclick="loadStats()">↻ Refresh</button>
         </div>
-        <div class="scroll" style="max-height:240px">
+        <div class="scroll" style="max-height:360px">
           <table>
             <thead><tr><th>User / Instagram</th><th>Listening To</th><th>Style</th><th>Device</th><th>Last Seen</th></tr></thead>
             <tbody id="liveBody"></tbody>
@@ -90,7 +97,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card section-panel" id="panelTokens" style="display:none">
         <div class="toolbar">
           <div class="tabs" id="tokFilterTabs">
             <button class="tab active" onclick="setFilter('all', this)">All Tokens</button>
@@ -113,29 +120,28 @@
         </div>
       </div>
 
-      <div class="grid2">
-        <div class="card">
-          <div class="toolbar">
-            <h2 style="font-size:16px; margin:0">Recent Website Visitors</h2>
-            <button class="btn danger sm" onclick="if(confirm('Clear visit & download logs?')) tokAction('clear_logs')">Clear Logs</button>
-          </div>
-          <div class="scroll">
-            <table>
-              <thead><tr><th>Time</th><th>IP</th><th>Page / Device</th></tr></thead>
-              <tbody id="visBody"></tbody>
-            </table>
-          </div>
+      <div class="card section-panel" id="panelVisitors" style="display:none">
+        <div class="toolbar">
+          <h2 style="font-size:16px; margin:0">Recent Website Visitors</h2>
+          <button class="btn danger sm" onclick="if(confirm('Clear visit & download logs?')) tokAction('clear_logs')">Clear Logs</button>
         </div>
-        <div class="card">
-          <div class="toolbar">
-            <h2 style="font-size:16px; margin:0">Recent Downloads</h2>
-          </div>
-          <div class="scroll">
-            <table>
-              <thead><tr><th>Time</th><th>Build</th><th>IP</th></tr></thead>
-              <tbody id="dlBody"></tbody>
-            </table>
-          </div>
+        <div class="scroll" style="max-height:360px">
+          <table>
+            <thead><tr><th>Time</th><th>IP</th><th>Page / Device</th></tr></thead>
+            <tbody id="visBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card section-panel" id="panelDownloads" style="display:none">
+        <div class="toolbar">
+          <h2 style="font-size:16px; margin:0">Recent Downloads</h2>
+        </div>
+        <div class="scroll" style="max-height:360px">
+          <table>
+            <thead><tr><th>Time</th><th>Build</th><th>IP</th></tr></thead>
+            <tbody id="dlBody"></tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -202,6 +208,15 @@ async function loadStats(){
   document.getElementById("kTokTot").textContent = `${s.tokens_unused} unused • ${s.tokens_revoked} revoked`;
   renderTokens();
   renderLogs();
+}
+
+function switchSection(name, btn){
+  document.querySelectorAll("#mainTabs .tab").forEach(b=>b.classList.remove("active"));
+  btn.classList.add("active");
+  const map = {live:"panelLive", tokens:"panelTokens", visitors:"panelVisitors", downloads:"panelDownloads"};
+  document.querySelectorAll(".section-panel").forEach(p=>p.style.display="none");
+  const el = document.getElementById(map[name]);
+  if(el) el.style.display = "block";
 }
 
 function setFilter(f, btn){
