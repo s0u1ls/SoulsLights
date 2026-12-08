@@ -69,22 +69,25 @@
     </div>
 
     <div id="dashView" style="display:none">
-      <div class="kpis">
-        <div class="card kpi"><div class="lbl">Live App Users</div><div class="val" id="kLive" style="color:#4ade80">0</div><div class="hint">Active in last 90s</div></div>
-        <div class="card kpi"><div class="lbl">Website Visits</div><div class="val" id="kVisits">0</div><div class="hint" id="kUniq">0 unique IPs</div></div>
-        <div class="card kpi"><div class="lbl">Total Downloads</div><div class="val" id="kDls">0</div><div class="hint" id="kDlBreak">0 EXE • 0 DMG</div></div>
-        <div class="card kpi"><div class="lbl">Tokens Used</div><div class="val" id="kUsed">0</div><div class="hint" id="kTokTot">0 unused • 0 revoked</div></div>
-        <div class="card kpi"><div class="lbl">Master Token</div><div class="val" style="font-family:monospace">7282</div><div class="hint">Unlimited activations</div></div>
-      </div>
-
       <div class="tabs" id="mainTabs" style="margin-bottom:16px">
-        <button class="tab active" onclick="switchSection('live', this)">Live Listeners</button>
+        <button class="tab active" onclick="switchSection('overview', this)">Overview</button>
+        <button class="tab" onclick="switchSection('live', this)">Live Listeners</button>
         <button class="tab" onclick="switchSection('tokens', this)">Activation Tokens</button>
         <button class="tab" onclick="switchSection('visitors', this)">Website Visitors</button>
         <button class="tab" onclick="switchSection('downloads', this)">Downloads</button>
       </div>
 
-      <div class="card section-panel" id="panelLive">
+      <div class="section-panel" id="panelOverview">
+        <div class="kpis">
+          <div class="card kpi"><div class="lbl">Live App Users</div><div class="val" id="kLive" style="color:#4ade80">0</div><div class="hint">Active in last 90s</div></div>
+          <div class="card kpi"><div class="lbl">Website Visits</div><div class="val" id="kVisits">0</div><div class="hint" id="kUniq">0 unique IPs</div></div>
+          <div class="card kpi"><div class="lbl">Total Downloads</div><div class="val" id="kDls">0</div><div class="hint" id="kDlBreak">0 EXE • 0 DMG</div></div>
+          <div class="card kpi"><div class="lbl">Tokens Used</div><div class="val" id="kUsed">0</div><div class="hint" id="kTokTot">0 unused • 0 revoked</div></div>
+          <div class="card kpi"><div class="lbl">Master Token</div><div class="val" style="font-family:monospace">7282</div><div class="hint">Unlimited activations</div></div>
+        </div>
+      </div>
+
+      <div class="card section-panel" id="panelLive" style="display:none">
         <div class="toolbar">
           <h2 style="font-size:16px; margin:0">Live Listeners (Active Now)</h2>
           <button class="btn sm" onclick="loadStats()">↻ Refresh</button>
@@ -213,11 +216,12 @@ async function loadStats(){
 function switchSection(name, btn){
   document.querySelectorAll("#mainTabs .tab").forEach(b=>b.classList.remove("active"));
   btn.classList.add("active");
-  const map = {live:"panelLive", tokens:"panelTokens", visitors:"panelVisitors", downloads:"panelDownloads"};
+  const map = {overview:"panelOverview", live:"panelLive", tokens:"panelTokens", visitors:"panelVisitors", downloads:"panelDownloads"};
   document.querySelectorAll(".section-panel").forEach(p=>p.style.display="none");
   const el = document.getElementById(map[name]);
   if(el) el.style.display = "block";
 }
+setInterval(() => { if (adminTok) loadStats(); }, 15000);
 
 function setFilter(f, btn){
   curFilter = f;

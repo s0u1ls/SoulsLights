@@ -251,7 +251,7 @@ def main():
         engine_ctrl = EngineController(config_mgr, media_mon)
 
         def _live_heartbeat_loop():
-            import json as _json, urllib.request as _ureq
+            import json as _json, ssl as _ssl, urllib.request as _ureq
             from core.licensing import get_machine_id
             from core.version import APP_VERSION, DEFAULT_TOKEN_API_URL
             api_base = (config_mgr.config.get("token_api_url") or DEFAULT_TOKEN_API_URL or "").strip().rstrip("/")
@@ -260,16 +260,21 @@ def main():
             mid = get_machine_id()
             while running_flag[0]:
                 try:
-                    info = media_mon.get_current_track() if hasattr(media_mon, "get_current_track") else {}
-                    info = info or {}
+                    info = getattr(media_mon, "current_info", None) or {}
+                    raw_title = str(info.get("title") or info.get("track") or "")
+                    if raw_title == "No Active Music":
+                        raw_title = ""
+                        raw_artist = ""
+                    else:
+                        raw_artist = str(info.get("artist") or "")
                     style = config_mgr.config.get("lyrics", {}).get("style", "")
                     prof = config_mgr.config.get("user_profile") or {}
                     payload = _json.dumps({
                         "machine_id": mid,
                         "user_name": str(prof.get("name") or "")[:80],
                         "instagram": str(prof.get("instagram") or "")[:80],
-                        "track": str(info.get("title") or info.get("track") or "")[:120],
-                        "artist": str(info.get("artist") or "")[:120],
+                        "track": raw_title[:120],
+                        "artist": raw_artist[:120],
                         "style": str(style)[:60],
                         "version": APP_VERSION,
                     }).encode("utf-8")
@@ -279,7 +284,10 @@ def main():
                         headers={"Content-Type": "application/json", "User-Agent": f"SoulsLights/{APP_VERSION}"},
                         method="POST",
                     )
-                    _ureq.urlopen(req, timeout=5).close()
+                    try:
+                        _ureq.urlopen(req, timeout=5).close()
+                    except Exception:
+                        _ureq.urlopen(req, timeout=5, context=_ssl._create_unverified_context()).close()
                 except Exception:
                     pass
                 for _ in range(30):
