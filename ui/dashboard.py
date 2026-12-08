@@ -2002,7 +2002,7 @@ class UnifiedDashboard(ctk.CTk):
         colors_list = list(amb.get("custom_colors") or [amb.get("color_1", "#6366F1"), amb.get("color_2", "#EC4899")])
         pop_w = 604 if key == "Glow" else 584
         extra_col_rows = max(0, (len(colors_list) + 2) // 13) if key == "Glow" else 0
-        pop_h = {"Lyrics": 650, "Glow": 612 + extra_col_rows * 30, "Screen": 566, "Options": 700}.get(key, 340)
+        pop_h = {"Lyrics": 650, "Glow": 612 + extra_col_rows * 30, "Screen": 662, "Options": 700}.get(key, 340)
         px0 = max(18, (w - pop_w) // 2)
         py0 = 56
         self._popover_rect = (px0, py0, px0 + pop_w, py0 + pop_h)
@@ -2247,7 +2247,13 @@ class UnifiedDashboard(ctk.CTk):
             d.text((pad, y), "LYRIC MONITOR ASSIGNMENT", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
             monitor_choices = ["Primary Display"] + [m["device"] for m in get_monitors()]
-            y = self._draw_pop_chips(panel, pad, y, inner_w, monitor_choices, lyr.get("primary_display", "Primary Display"), "lyrdisplay1", px0, py0, f_chip) + 8
+            y = self._draw_pop_chips(panel, pad, y, inner_w, monitor_choices, lyr.get("primary_display", "Primary Display"), "lyrdisplay1", px0, py0, f_chip) + 12
+
+            d = ImageDraw.Draw(panel)
+            d.text((pad, y), "SNAP LYRICS STAGE", font=f_sec, fill=(192, 132, 252, 220))
+            y += 18
+            snap_choices = ["Center", "Top", "Bottom", "Top Left", "Top Right", "Bottom Left", "Bottom Right", "Next Display"]
+            y = self._draw_pop_chips(panel, pad, y, inner_w, snap_choices, "", "lyrsnap", px0, py0, f_chip) + 8
 
             sp_cfg = cfg.get("spotify", {})
             sp_on = bool(sp_cfg.get("refresh_token") or sp_cfg.get("access_token"))
@@ -2370,6 +2376,9 @@ class UnifiedDashboard(ctk.CTk):
             monitors = get_monitors()
             self.cfg_mgr.save_config()
             self.engine.restart_lyrics()
+            self._render_popover()
+        elif act.startswith("lyrsnap:"):
+            self.engine.lyrics_engine.snap_position(act[8:])
             self._render_popover()
         elif act == "reset_scale":
             self._on_font_scale_change(1.0)
