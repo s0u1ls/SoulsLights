@@ -53,6 +53,7 @@ from core.licensing import LicenseManager
 from ui.activation_window import ActivationWindow
 from ui.dashboard import UnifiedDashboard
 from ui.tray import SystemTrayManager
+from ui.mode_picker import choose_visual_mode
 
 _MUTEX_NAME = "Local\\SoulsLights.SingleInstance"
 _SHOW_EVENT_NAME = "Local\\SoulsLights.ShowWindow"
@@ -225,15 +226,30 @@ def main():
             pass
 
     try:
+        visual_mode = "soulslights"
+        if not start_minimized:
+            visual_mode = choose_visual_mode()
+
         config_mgr = ConfigManager()
-        license_mgr = LicenseManager(config_mgr)
-        if not license_mgr.is_activated():
-            log("App not activated; showing token activation gate.")
-            act_win = ActivationWindow(license_mgr)
-            act_win.mainloop()
-            if not act_win.activated and not license_mgr.is_activated():
-                log("Activation cancelled by user; exiting.")
-                return
+        config_mgr.config["experience_mode"] = visual_mode
+        lyrics_cfg = config_mgr.config["lyrics"]
+        if visual_mode == "needle":
+            lyrics_cfg["soulslights_style"] = lyrics_cfg.get("soulslights_style", lyrics_cfg.get("style", "Fisheye Visual"))
+            lyrics_cfg["dual_visualizations"] = True
+            lyrics_cfg["style"] = lyrics_cfg.get("needle_primary_style", "Bloom")
+            lyrics_cfg["secondary_style"] = "Karaoke"
+        else:
+            lyrics_cfg["dual_visualizations"] = False
+            lyrics_cfg["style"] = lyrics_cfg.get("soulslights_style", lyrics_cfg.get("style", "Fisheye Visual"))
+        # Token activation gate temporarily disabled — load straight into app
+        # license_mgr = LicenseManager(config_mgr)
+        # if not license_mgr.is_activated():
+        #     log("App not activated; showing token activation gate.")
+        #     act_win = ActivationWindow(license_mgr)
+        #     act_win.mainloop()
+        #     if not act_win.activated and not license_mgr.is_activated():
+        #         log("Activation cancelled by user; exiting.")
+        #         return
 
         pref = config_mgr.config.get("lyrics", {}).get("player_preference", "Music Apps First")
         media_mon = MediaMonitor(player_preference=pref, config_manager=config_mgr)
