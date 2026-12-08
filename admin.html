@@ -84,7 +84,7 @@
         </div>
         <div class="scroll" style="max-height:240px">
           <table>
-            <thead><tr><th>Listening To</th><th>Style</th><th>Device</th><th>Last Seen</th></tr></thead>
+            <thead><tr><th>User / Instagram</th><th>Listening To</th><th>Style</th><th>Device</th><th>Last Seen</th></tr></thead>
             <tbody id="liveBody"></tbody>
           </table>
         </div>
@@ -247,11 +247,12 @@ function renderLogs(){
   const live = statsData.live_sessions || [];
   document.getElementById("liveBody").innerHTML = live.length
     ? live.map(l => {
+        const who = l.user_name ? `<b>${esc(l.user_name)}</b>${l.instagram ? ` <span style="color:var(--muted)">(${esc(l.instagram)})</span>` : ""}` : `<span style="color:var(--muted)">—</span>`;
         const song = l.track ? `<b>${esc(l.track)}</b>${l.artist ? ` <span style="color:var(--muted)">— ${esc(l.artist)}</span>` : ""}` : `<span style="color:var(--muted)">Idle / No track</span>`;
         const ago = l.last_seen_ms ? `${Math.max(0, Math.round((Date.now() - l.last_seen_ms) / 1000))}s ago` : esc(l.last_seen);
-        return `<tr><td>${song}</td><td>${esc(l.style || "—")}</td><td style="font-family:monospace">${esc((l.machine_id||"").slice(0,12))}</td><td>${ago}</td></tr>`;
+        return `<tr><td>${who}</td><td>${song}</td><td>${esc(l.style || "—")}</td><td style="font-family:monospace">${esc((l.machine_id||"").slice(0,12))}</td><td>${ago}</td></tr>`;
       }).join("")
-    : `<tr><td colspan="4" style="color:var(--muted); text-align:center">No active listeners right now</td></tr>`;
+    : `<tr><td colspan="5" style="color:var(--muted); text-align:center">No active listeners right now</td></tr>`;
   document.getElementById("visBody").innerHTML = (statsData.visits || []).map(v =>
     `<tr><td>${esc(v.ts)}</td><td>${esc(v.ip)}</td><td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(v.page)} • ${esc(v.user_agent)}</td></tr>`
   ).join("");

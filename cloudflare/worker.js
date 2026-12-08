@@ -78,6 +78,8 @@ export default {
       }
       sessions[mid] = {
         machine_id: mid,
+        user_name: String(body.user_name || "").slice(0, 80),
+        instagram: String(body.instagram || "").slice(0, 80),
         track: String(body.track || "").slice(0, 120),
         artist: String(body.artist || "").slice(0, 120),
         style: String(body.style || "").slice(0, 60),

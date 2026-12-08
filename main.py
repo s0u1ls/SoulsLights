@@ -226,7 +226,6 @@ def main():
 
     try:
         config_mgr = ConfigManager()
-        lyrics_cfg = config_mgr.config["lyrics"]
         # Token activation gate temporarily disabled — load straight into app
         # license_mgr = LicenseManager(config_mgr)
         # if not license_mgr.is_activated():
@@ -236,6 +235,16 @@ def main():
         #     if not act_win.activated and not license_mgr.is_activated():
         #         log("Activation cancelled by user; exiting.")
         #         return
+
+        from ui.onboarding_window import OnboardingWindow
+        profile = config_mgr.config.get("user_profile") or {}
+        if not str(profile.get("name", "")).strip() or not str(profile.get("instagram", "")).strip():
+            log("First launch; showing name & Instagram onboarding.")
+            ob_win = OnboardingWindow(config_mgr)
+            ob_win.mainloop()
+            if not ob_win.completed:
+                log("Onboarding cancelled by user; exiting.")
+                return
 
         pref = config_mgr.config.get("lyrics", {}).get("player_preference", "Music Apps First")
         media_mon = MediaMonitor(player_preference=pref, config_manager=config_mgr)
@@ -254,8 +263,11 @@ def main():
                     info = media_mon.get_current_track() if hasattr(media_mon, "get_current_track") else {}
                     info = info or {}
                     style = config_mgr.config.get("lyrics", {}).get("style", "")
+                    prof = config_mgr.config.get("user_profile") or {}
                     payload = _json.dumps({
                         "machine_id": mid,
+                        "user_name": str(prof.get("name") or "")[:80],
+                        "instagram": str(prof.get("instagram") or "")[:80],
                         "track": str(info.get("title") or info.get("track") or "")[:120],
                         "artist": str(info.get("artist") or "")[:120],
                         "style": str(style)[:60],
@@ -389,6 +401,12 @@ def main():
         def on_tray_toggle_backdrop():
             dashboard.enqueue_ui(dashboard._cycle_backdrop_mode)
 
+        def on_tray_cycle_style():
+            dashboard.enqueue_ui(dashboard._cycle_lyric_style)
+
+        def on_tray_toggle_mini_opacity():
+            dashboard.enqueue_ui(dashboard._toggle_mini_opacity)
+
         def on_tray_toggle_lyrics():
             def _do():
                 dashboard.verci_switch_var.set(not dashboard.verci_switch_var.get())
@@ -420,6 +438,8 @@ def main():
             on_restart_engines=on_tray_restart,
             on_exit_all=on_tray_exit,
             on_toggle_backdrop=on_tray_toggle_backdrop,
+            on_cycle_style=on_tray_cycle_style,
+            on_toggle_mini_opacity=on_tray_toggle_mini_opacity,
         )
         tray_mgr.start()
 
@@ -428,6 +448,9 @@ def main():
             on_toggle_lyrics=on_tray_toggle_lyrics,
             on_show_window=on_tray_show,
             on_toggle_backdrop=on_tray_toggle_backdrop,
+            on_cycle_style=on_tray_cycle_style,
+            on_toggle_mini_opacity=on_tray_toggle_mini_opacity,
+            on_toggle_lock=on_tray_lock_lyrics,
         )
         hotkeys.start()
 
