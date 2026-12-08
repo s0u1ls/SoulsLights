@@ -249,11 +249,8 @@ def main():
                     else:
                         raw_artist = str(info.get("artist") or "")
                     style = config_mgr.config.get("lyrics", {}).get("style", "")
-                    prof = config_mgr.config.get("user_profile") or {}
                     payload = _json.dumps({
                         "machine_id": mid,
-                        "user_name": str(prof.get("name") or "")[:80],
-                        "instagram": str(prof.get("instagram") or "")[:80],
                         "track": raw_title[:120],
                         "artist": raw_artist[:120],
                         "style": str(style)[:60],
