@@ -5,6 +5,7 @@ import shutil
 import threading
 import time
 import math
+import random
 import colorsys
 import traceback
 import urllib.request
@@ -413,6 +414,10 @@ class AlbumBackdropEngine:
         self._grain_tex = self._build_grain_tex()
         self._tmp_a = Image.new("RGB", (self.SRC_W, self.SRC_H), (0, 0, 0))
         self._tmp_b = Image.new("RGB", (self.SRC_W, self.SRC_H), (0, 0, 0))
+        self._depth_motes = self._build_depth_motes(self._MOTE_COUNT)
+        self._mote_sprites = {}
+        self._mote_color_key = None
+        self._mote_env = 0.0
         self._vig_mul = self._build_vignette_mul()
         self._mv_vig_mul = self._build_vignette_mul(edge_level=205)
 
@@ -618,6 +623,85 @@ class AlbumBackdropEngine:
             self.parallax_enabled = bool(enabled)
             if depth is not None:
                 self.parallax_depth = max(0.0, min(1.0, float(depth)))
+
+    # ---- 3D depth motes: a floating-particle midground between backdrop and lyrics ----
+    _MOTE_COUNT = 26
+
+    @staticmethod
+    def _build_depth_motes(count: int):
+        """Deterministic field of soft light motes. z: 0 = far (behind), 1 = near (in front)."""
+        rng = random.Random(1337)
+        motes = []
+        for i in range(count):
+            z = rng.random()
+            motes.append({
+                "x": rng.random(),
+                "y": rng.random(),
+                "z": z,
+                "r": 2.0 + z * 6.5,
+                "rise": 0.004 + 0.010 * z,
+                "sway_f": 0.18 + rng.random() * 0.25,
+                "sway_a": 0.006 + rng.random() * 0.012,
+                "ph": rng.random() * math.tau,
+                "ci": i % 3,
+            })
+        return motes
+
+    def _mote_sprite(self, radius: int, level: int, ci: int):
+        key = (radius, level, ci)
+        spr = self._mote_sprites.get(key)
+        if spr is not None:
+            return spr
+        try:
+            base = self._colors[ci % len(self._colors)].lstrip("#")
+            cr, cg, cb = int(base[0:2], 16), int(base[2:4], 16), int(base[4:6], 16)
+        except Exception:
+            cr, cg, cb = 200, 200, 255
+        # Lift palette towards white so motes read as light, not as colour blobs
+        col = (int(cr + (255 - cr) * 0.6), int(cg + (255 - cg) * 0.6), int(cb + (255 - cb) * 0.6))
+        size = radius * 2 + 1
+        mask = Image.new("L", (size, size), 0)
+        md = ImageDraw.Draw(mask)
+        peak = int(255 * level / 8.0)
+        for k in range(radius, 0, -1):
+            u = k / float(radius)
+            md.ellipse([radius - k, radius - k, radius + k, radius + k], fill=int(peak * (1.0 - u) ** 1.6))
+        spr = (Image.new("RGB", (size, size), col), mask)
+        if len(self._mote_sprites) > 600:
+            self._mote_sprites.clear()
+        self._mote_sprites[key] = spr
+        return spr
+
+    def _composite_depth_motes(self, frame_rgb, t_anim: float, bloom: float, px: float, py: float, depth: float, env: float):
+        """Screens drifting motes over the backdrop. Far motes slide against the cursor with the
+        backdrop, near motes slide with it like the lyrics, so the layers separate in depth."""
+        if env <= 0.01 or frame_rgb is None or frame_rgb.size != (self.SRC_W, self.SRC_H):
+            return frame_rgb
+        ckey = tuple(self._colors[:3])
+        if ckey != self._mote_color_key:
+            self._mote_color_key = ckey
+            self._mote_sprites.clear()
+        # Paste straight onto the frame: a masked paste of a near-white sprite reads like a screen
+        # blend at a fraction of the full-frame cost. Only copy when the frame is a cached base.
+        shared = (frame_rgb is self._base_bg or frame_rgb is self._blob_base or frame_rgb is self._cover_src)
+        layer = frame_rgb.copy() if shared else frame_rgb
+        shift_k = self.SRC_W * 0.032 * depth
+        for m in self._depth_motes:
+            z = m["z"]
+            yy = (m["y"] - t_anim * m["rise"]) % 1.0
+            xx = m["x"] + math.sin(t_anim * m["sway_f"] + m["ph"]) * m["sway_a"]
+            dz = z - 0.4
+            cx = xx * self.SRC_W + px * dz * shift_k
+            cy = yy * (self.SRC_H + 40) - 20 + py * dz * shift_k * 0.7
+            twinkle = 0.72 + 0.28 * math.sin(t_anim * (0.6 + z) + m["ph"] * 2.0)
+            a = (0.22 + 0.38 * z) * twinkle * (1.0 + bloom * (0.35 + 0.5 * z)) * env
+            level = max(0, min(8, int(round(a * 8))))
+            if level <= 0:
+                continue
+            rad = max(1, int(round(m["r"] * (1.0 + bloom * 0.25 * z))))
+            col_img, mask = self._mote_sprite(rad, level, m["ci"])
+            layer.paste(col_img, (int(cx) - rad, int(cy) - rad), mask)
+        return layer
 
     def set_target_displays(self, target: str):
         with self._lock:
@@ -880,8 +964,8 @@ class AlbumBackdropEngine:
                 deg = -math.degrees(self._vinyl_angle) % 360.0
                 rot_disc = self._vinyl_disc.rotate(deg, resample=Image.Resampling.BICUBIC)
                 rgba_sc = scene.convert("RGBA")
-                vx0 = (self.SRC_W - rot_disc.width) // 2
-                vy0 = (self.SRC_H - rot_disc.height) // 2
+                vx0 = (self.SRC_W - rot_disc.width) // 2 - int(parallax_x * parallax_depth * self.SRC_W * 0.012)
+                vy0 = (self.SRC_H - rot_disc.height) // 2 - int(parallax_y * parallax_depth * self.SRC_H * 0.012)
                 rgba_sc.alpha_composite(rot_disc, (vx0, vy0))
                 if self._vinyl_sheen is not None:
                     rgba_sc.alpha_composite(self._vinyl_sheen, (vx0, vy0))
@@ -968,10 +1052,13 @@ class AlbumBackdropEngine:
         b2 = self._blob_2.resize((b2_w, b2_h), Image.Resampling.BILINEAR)
 
         # Sweeping figure-8 opposing paths so the 2 plasma globes command the dark stage
-        cx1 = int(self.SRC_W * (0.24 + 0.14 * math.sin(t_anim * 0.42)))
-        cy1 = int(self.SRC_H * (0.38 + 0.24 * math.cos(t_anim * 0.31)))
-        cx2 = int(self.SRC_W * (0.76 - 0.14 * math.sin(t_anim * 0.42)))
-        cy2 = int(self.SRC_H * (0.62 - 0.24 * math.cos(t_anim * 0.31)))
+        # Far layer: the globes drift slightly against the cursor (lyrics move with it)
+        par_dx = -parallax_x * parallax_depth * self.SRC_W * 0.016
+        par_dy = -parallax_y * parallax_depth * self.SRC_H * 0.016
+        cx1 = int(self.SRC_W * (0.24 + 0.14 * math.sin(t_anim * 0.42)) + par_dx)
+        cy1 = int(self.SRC_H * (0.38 + 0.24 * math.cos(t_anim * 0.31)) + par_dy)
+        cx2 = int(self.SRC_W * (0.76 - 0.14 * math.sin(t_anim * 0.42)) + par_dx)
+        cy2 = int(self.SRC_H * (0.62 - 0.24 * math.cos(t_anim * 0.31)) + par_dy)
 
         self._tmp_a.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
         self._tmp_a.paste(b1, (cx1 - b1_w // 2, cy1 - b1_h // 2))
@@ -1137,6 +1224,15 @@ class AlbumBackdropEngine:
                         frame_rgb = (self._render_anim_frame(anim_t, peak, bloom, style_str, darkness, blur_r, self._parallax_x, self._parallax_y, parallax_depth) or dark_bg) if has_media else dark_bg
                 else:
                     frame_rgb = (self._render_anim_frame(anim_t, peak, bloom, style_str, darkness, blur_r, self._parallax_x, self._parallax_y, parallax_depth) or dark_bg) if has_media else dark_bg
+
+                # Depth motes fade in/out with the parallax toggle so switching it never pops
+                mote_target = 1.0 if (parallax_on and has_media and parallax_depth > 0.01) else 0.0
+                self._mote_env += (mote_target - self._mote_env) * min(1.0, dt * 2.2)
+                if self._mote_env > 0.01 and frame_rgb is not dark_bg:
+                    frame_rgb = self._composite_depth_motes(
+                        frame_rgb, anim_t, bloom, self._parallax_x, self._parallax_y,
+                        max(0.15, parallax_depth), self._mote_env,
+                    )
 
                 if self._xfer_u < 1.0 and self._prev_frame is not None:
                     self._xfer_u = min(1.0, self._xfer_u + dt * 1.35)
