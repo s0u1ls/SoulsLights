@@ -55,6 +55,22 @@ export default {
         ts: now,
       });
       await kv.put("downloads", JSON.stringify(dls.slice(0, 200)));
+      if (body.user_name || body.instagram) {
+        const users = JSON.parse((await kv.get("users")) || "{}");
+        const ukey = String(body.instagram || ip || now).toLowerCase().slice(0, 64);
+        const prev = users[ukey] || {};
+        users[ukey] = {
+          user_name: String(body.user_name || prev.user_name || "").slice(0, 80),
+          instagram: String(body.instagram || prev.instagram || "").slice(0, 80),
+          machine_id: prev.machine_id || "",
+          ip,
+          last_track: prev.last_track || "",
+          last_style: prev.last_style || "",
+          first_seen: prev.first_seen || now,
+          last_seen: now,
+        };
+        await kv.put("users", JSON.stringify(users));
+      }
       const k = os === "macos" ? "mac_downloads" : "win_downloads";
       await kv.put(k, String(Number((await kv.get(k)) || "0") + 1));
       return json({ ok: true });
@@ -96,6 +112,22 @@ export default {
         last_seen_ms: nowMs,
       };
       await kv.put("live_sessions", JSON.stringify(sessions));
+      if (body.user_name || body.instagram) {
+        const users = JSON.parse((await kv.get("users")) || "{}");
+        const ukey = String(mid || body.instagram || ip).toLowerCase().slice(0, 64);
+        const prev = users[ukey] || {};
+        users[ukey] = {
+          user_name: String(body.user_name || prev.user_name || "").slice(0, 80),
+          instagram: String(body.instagram || prev.instagram || "").slice(0, 80),
+          machine_id: mid,
+          ip,
+          last_track: String(body.track || prev.last_track || "").slice(0, 120),
+          last_style: String(body.style || prev.last_style || "").slice(0, 60),
+          first_seen: prev.first_seen || now,
+          last_seen: now,
+        };
+        await kv.put("users", JSON.stringify(users));
+      }
       return json({ ok: true });
     }
 
@@ -146,6 +178,8 @@ export default {
       const live_sessions = Object.values(rawSessions)
         .filter((s) => s && (nowMs - (s.last_seen_ms || 0)) <= 90000)
         .sort((a, b) => (b.last_seen_ms || 0) - (a.last_seen_ms || 0));
+      const usersObj = JSON.parse((await kv.get("users")) || "{}");
+      const users = Object.values(usersObj).sort((a, b) => String(b.last_seen || "").localeCompare(String(a.last_seen || "")));
       return json({
         ok: true,
         summary: {
@@ -155,12 +189,13 @@ export default {
           mac_downloads,
           total_downloads: win_downloads + mac_downloads,
           live_users: live_sessions.length,
+          total_users: users.length,
           tokens_total: tokens.length,
           tokens_used: tokens.filter((t) => t.used && !t.is_master).length,
           tokens_unused: tokens.filter((t) => !t.used && !t.revoked && !t.is_master).length,
           tokens_revoked: tokens.filter((t) => t.revoked).length,
         },
-        tokens, visits, downloads, live_sessions,
+        tokens, visits, downloads, live_sessions, users,
       });
     }
 

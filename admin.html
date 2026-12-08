@@ -72,6 +72,7 @@
       <div class="tabs" id="mainTabs" style="margin-bottom:16px">
         <button class="tab active" onclick="switchSection('overview', this)">Overview</button>
         <button class="tab" onclick="switchSection('live', this)">Live Listeners</button>
+        <button class="tab" onclick="switchSection('users', this)">Users</button>
         <button class="tab" onclick="switchSection('tokens', this)">Activation Tokens</button>
         <button class="tab" onclick="switchSection('visitors', this)">Website Visitors</button>
         <button class="tab" onclick="switchSection('downloads', this)">Downloads</button>
@@ -96,6 +97,19 @@
           <table>
             <thead><tr><th>User / Instagram</th><th>Listening To</th><th>Style</th><th>Device</th><th>Last Seen</th></tr></thead>
             <tbody id="liveBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card section-panel" id="panelUsers" style="display:none">
+        <div class="toolbar">
+          <h2 style="font-size:16px; margin:0">Registered Users (Linked Forever)</h2>
+          <button class="btn sm" onclick="loadStats()">↻ Refresh</button>
+        </div>
+        <div class="scroll" style="max-height:360px">
+          <table>
+            <thead><tr><th>Name</th><th>Instagram ID</th><th>Device ID</th><th>Last Track</th><th>First Seen</th><th>Last Seen</th></tr></thead>
+            <tbody id="usersBody"></tbody>
           </table>
         </div>
       </div>
@@ -216,7 +230,7 @@ async function loadStats(){
 function switchSection(name, btn){
   document.querySelectorAll("#mainTabs .tab").forEach(b=>b.classList.remove("active"));
   btn.classList.add("active");
-  const map = {overview:"panelOverview", live:"panelLive", tokens:"panelTokens", visitors:"panelVisitors", downloads:"panelDownloads"};
+  const map = {overview:"panelOverview", live:"panelLive", users:"panelUsers", tokens:"panelTokens", visitors:"panelVisitors", downloads:"panelDownloads"};
   document.querySelectorAll(".section-panel").forEach(p=>p.style.display="none");
   const el = document.getElementById(map[name]);
   if(el) el.style.display = "block";
@@ -272,6 +286,10 @@ function renderLogs(){
         return `<tr><td>${who}</td><td>${song}</td><td>${esc(l.style || "—")}</td><td style="font-family:monospace">${esc((l.machine_id||"").slice(0,12))}</td><td>${ago}</td></tr>`;
       }).join("")
     : `<tr><td colspan="5" style="color:var(--muted); text-align:center">No active listeners right now</td></tr>`;
+  const users = statsData.users || [];
+  document.getElementById("usersBody").innerHTML = users.length
+    ? users.map(u => `<tr><td><b>${esc(u.user_name || "—")}</b></td><td>${esc(u.instagram || "—")}</td><td style="font-family:monospace">${esc((u.machine_id||"—").slice(0,12))}</td><td>${esc(u.last_track || "—")}</td><td>${esc(u.first_seen || "—")}</td><td>${esc(u.last_seen || "—")}</td></tr>`).join("")
+    : `<tr><td colspan="6" style="color:var(--muted); text-align:center">No registered users yet</td></tr>`;
   document.getElementById("visBody").innerHTML = (statsData.visits || []).map(v =>
     `<tr><td>${esc(v.ts)}</td><td>${esc(v.ip)}</td><td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(v.page)} • ${esc(v.user_agent)}</td></tr>`
   ).join("");
