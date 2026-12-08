@@ -77,6 +77,7 @@ DEFAULT_CONFIG = {
         "mini_player_y": None,
         "mini_player_opacity": 255,
         "mini_player_pin_on_top": False,
+        "mini_player_scale": 1.0,
         "quick_favorites": [None, None, None],
     }
 }

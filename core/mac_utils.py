@@ -280,6 +280,17 @@ def _get_draggable_view_class():
             if owner and not owner.click_through:
                 owner._notify_moved()
 
+        def scrollWheel_(self, event):
+            owner = getattr(self, "_py_owner", None)
+            if not owner or owner.click_through or owner.on_scroll is None:
+                return
+            try:
+                dy = float(event.scrollingDeltaY())
+                if abs(dy) >= 1.0:
+                    owner.on_scroll(dy)
+            except Exception:
+                pass
+
     _DRAGGABLE_VIEW_CLS = SoulsLightsOverlayView
     return _DRAGGABLE_VIEW_CLS
 
@@ -312,6 +323,7 @@ class MacOverlayWindow:
         click_through: bool = True,
         on_move=None,
         on_click=None,
+        on_scroll=None,
     ):
         self.x = int(x)
         self.y = int(y)
@@ -321,6 +333,7 @@ class MacOverlayWindow:
         self.click_through = bool(click_through)
         self.on_move = on_move
         self.on_click = on_click
+        self.on_scroll = on_scroll
         self.visible = False
 
         self._nswindow = None
