@@ -1812,11 +1812,32 @@ class SyncedLyricsOverlay:
             self.chromatic_beat_flash = bool(enable)
 
     def _apply_beat_chromatic(self, image):
-        peak = float(getattr(self, "_audio_peak", 0.0))
-        if not self.chromatic_beat_flash or peak < 0.72:
+        """Micro RGB-split flash (1-2 px) that fires only on heavy beat transients.
+
+        `_audio_peak` is auto-gain normalized, so loud passages sit above the peak
+        threshold for long stretches. Requiring a strong `_audio_bloom` transient that
+        jumps clearly above its own slow EMA turns that into a short flash per hit,
+        which then decays quickly instead of holding the split on.
+        """
+        now = time.perf_counter()
+        dt = max(0.0, min(0.2, now - getattr(self, "_chroma_t", now)))
+        self._chroma_t = now
+        flash = getattr(self, "_chroma_flash", 0.0) * math.exp(-dt * 11.0)
+        if not self.chromatic_beat_flash:
+            self._chroma_flash = 0.0
             return image
-        amount = min(0.70, (peak - 0.72) * 2.6)
-        shift = 2 if peak >= 0.92 else 1
+        peak = float(getattr(self, "_audio_peak", 0.0))
+        bloom = float(getattr(self, "_audio_bloom", 0.0))
+        rise = bloom - float(getattr(self, "_audio_bloom_ema", 0.0))
+        if (peak >= 0.72 and bloom >= 0.55 and rise >= 0.18
+                and now - getattr(self, "_chroma_last_hit", 0.0) >= 0.14):
+            self._chroma_last_hit = now
+            flash = max(flash, min(1.0, 0.35 + (peak - 0.72) * 1.8 + (bloom - 0.55) * 1.2))
+        self._chroma_flash = flash
+        if flash < 0.08:
+            return image
+        amount = min(0.70, flash * 0.70)
+        shift = 2 if flash >= 0.7 else 1
         red, green, blue, alpha = image.split()
         split = Image.merge("RGBA", (ImageChops.offset(red, shift, 0), green,
                                       ImageChops.offset(blue, -shift, 0), alpha))
