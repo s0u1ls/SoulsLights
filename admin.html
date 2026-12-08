@@ -76,7 +76,6 @@
         <button class="tab active" onclick="switchSection('overview', this)">Overview</button>
         <button class="tab" onclick="switchSection('live', this)">Live Listeners</button>
         <button class="tab" onclick="switchSection('users', this)">Users</button>
-        <button class="tab" onclick="switchSection('tokens', this)">Activation Tokens</button>
         <button class="tab" onclick="switchSection('visitors', this)">Website Visitors</button>
         <button class="tab" onclick="switchSection('downloads', this)">Downloads</button>
       </div>
@@ -86,8 +85,7 @@
           <div class="card kpi"><div class="lbl">Live App Users</div><div class="val" id="kLive" style="color:#4ade80">0</div><div class="hint">Active in last 90s</div></div>
           <div class="card kpi"><div class="lbl">Website Visits</div><div class="val" id="kVisits">0</div><div class="hint" id="kUniq">0 unique IPs</div></div>
           <div class="card kpi"><div class="lbl">Total Downloads</div><div class="val" id="kDls">0</div><div class="hint" id="kDlBreak">0 EXE • 0 DMG</div></div>
-          <div class="card kpi"><div class="lbl">Tokens Used</div><div class="val" id="kUsed">0</div><div class="hint" id="kTokTot">0 unused • 0 revoked</div></div>
-          <div class="card kpi"><div class="lbl">Master Token</div><div class="val" style="font-family:monospace">7282</div><div class="hint">Unlimited activations</div></div>
+          <div class="card kpi"><div class="lbl">Registered Users</div><div class="val" id="kUsers">0</div><div class="hint">Linked Name + IG profiles</div></div>
         </div>
       </div>
 
@@ -224,16 +222,14 @@ async function loadStats(){
   document.getElementById("kUniq").textContent = `${s.unique_visitors} unique IPs`;
   document.getElementById("kDls").textContent = s.total_downloads;
   document.getElementById("kDlBreak").textContent = `${s.win_downloads} EXE • ${s.mac_downloads} DMG`;
-  document.getElementById("kUsed").textContent = s.tokens_used;
-  document.getElementById("kTokTot").textContent = `${s.tokens_unused} unused • ${s.tokens_revoked} revoked`;
-  renderTokens();
+  document.getElementById("kUsers").textContent = s.total_users ?? (statsData.users || []).length;
   renderLogs();
 }
 
 function switchSection(name, btn){
   document.querySelectorAll("#mainTabs .tab").forEach(b=>b.classList.remove("active"));
   btn.classList.add("active");
-  const map = {overview:"panelOverview", live:"panelLive", users:"panelUsers", tokens:"panelTokens", visitors:"panelVisitors", downloads:"panelDownloads"};
+  const map = {overview:"panelOverview", live:"panelLive", users:"panelUsers", visitors:"panelVisitors", downloads:"panelDownloads"};
   document.querySelectorAll(".section-panel").forEach(p=>p.style.display="none");
   const el = document.getElementById(map[name]);
   if(el) el.style.display = "block";

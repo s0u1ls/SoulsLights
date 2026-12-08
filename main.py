@@ -226,15 +226,6 @@ def main():
 
     try:
         config_mgr = ConfigManager()
-        # Token activation gate temporarily disabled — load straight into app
-        # license_mgr = LicenseManager(config_mgr)
-        # if not license_mgr.is_activated():
-        #     log("App not activated; showing token activation gate.")
-        #     act_win = ActivationWindow(license_mgr)
-        #     act_win.mainloop()
-        #     if not act_win.activated and not license_mgr.is_activated():
-        #         log("Activation cancelled by user; exiting.")
-        #         return
 
         from ui.onboarding_window import OnboardingWindow
         profile = config_mgr.config.get("user_profile") or {}
