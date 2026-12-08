@@ -1638,7 +1638,7 @@ class SyncedLyricsOverlay:
         self.custom_accent = (236, 72, 153)
         self.text_color = (255, 255, 255)
         self.font_name = "Geometric"
-        self.font_scale = 1.0
+        self.font_scale = 2.8
         self.offset_sec = 0.0
         self.click_through = True
         self.script_mode = "Auto"
@@ -1696,7 +1696,7 @@ class SyncedLyricsOverlay:
             self.custom_accent = _hex_to_rgb(v.get("custom_accent_color", "#EC4899"))
             self.text_color = _hex_to_rgb(v.get("custom_text_color", "#FFFFFF"), (255, 255, 255))
             self.font_name = v.get("font", "Geometric")
-            self.font_scale = max(0.6, min(2.8, float(v.get("font_scale", 1.0))))
+            self.font_scale = max(1.68, min(7.84, float(v.get("font_scale", 1.0)) * 2.8))
             self.offset_sec = float(v.get("sync_offset_ms", 0)) / 1000.0
             self.click_through = bool(v.get("click_through", True))
             self.fade_when_paused = bool(v.get("fade_when_paused", False))
@@ -1776,7 +1776,7 @@ class SyncedLyricsOverlay:
 
     def set_font_scale(self, scale: float):
         with self._lock:
-            self.font_scale = max(0.6, min(2.8, float(scale)))
+            self.font_scale = max(1.68, min(7.84, float(scale) * 2.8))
             self._dirty_font = True
 
     def set_offset_ms(self, ms: int):
@@ -1821,8 +1821,6 @@ class SyncedLyricsOverlay:
         split = Image.merge("RGBA", (ImageChops.offset(red, shift, 0), green,
                                       ImageChops.offset(blue, -shift, 0), alpha))
         return Image.blend(image, split, amount)
-            if not self.chorus_boost:
-                self.energy_boost = 0.0
 
     def set_album_palette(self, hex1: str, hex2: str = None):
         with self._lock:
