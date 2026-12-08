@@ -2609,6 +2609,7 @@ class SyncedLyricsOverlay:
                     slot_line = int(lyrics_snap[idx].get("vocal_slot", 0)) if (0 <= idx < len(lyrics_snap)) else 0
                     eff_acc = sec if (self.duet_split and slot_line == 1) else accent
                     eff_sec = accent if (self.duet_split and slot_line == 1) else sec
+                    self._update_shimmer_palette(eff_acc, eff_sec, info.get("thumbnail_img") if self.media_mon else None)
                     if (curr_is_fs and style == "Constellation" and lyrics_snap and idx >= 0 and flat_snap
                             and not in_interlude
                             and getattr(self.backdrop_engine, "backdrop_style", "") != "Lyrics Cutout"):
@@ -2909,7 +2910,7 @@ class SyncedLyricsOverlay:
                 for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (0, 0)):
                     gw_d.text((wx + dx, cy + dy), dw, font=f_act, fill=(*accent, a_gw), anchor="mm")
                 gt_d.text((wx, cy), dw, font=f_act, fill=(*act_tint, a_gt), anchor="mm")
-                td.text((wx, cy), dw, font=f_act, fill=(*act_tint, a_core), anchor="mm")
+                self._stamp_shimmer(txt_layer, wx, cy, dw, f_act, a_core, anim_t, tone=0.22, anchor="mm")
             elif is_done:
                 gw_d.text((wx, cy), dw, font=f_base, fill=(*accent, int(115 + 45 * beat_k)), anchor="mm")
                 td.text((wx, cy), dw, font=f_base, fill=(*done_tint, 178), anchor="mm")
@@ -2954,6 +2955,148 @@ class SyncedLyricsOverlay:
         if lit_ratio is not None and lit_rgba is not None:
             lit_n = max(1, min(len(text), int(math.ceil(len(text) * max(0.0, min(1.0, lit_ratio))))))
             draw.text((x, y), text[:lit_n], font=f_use, fill=lit_rgba)
+
+    # ---- Active-word shimmer: album-colour gradient with a sweeping sheen ----
+
+    @staticmethod
+    def _shimmer_vivid(rgb):
+        """Keeps a sampled colour bright and saturated enough to read as lit text on a dark stage."""
+        import colorsys
+        h, sat, val = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+        sat = min(0.86, sat * 1.15) if sat > 0.08 else sat
+        val = max(0.86, val)
+        r, g, b = colorsys.hsv_to_rgb(h, sat, val)
+        return (int(r * 255), int(g * 255), int(b * 255))
+
+    def _album_accent_colors(self, album_art):
+        """Up to three dominant, colourful accents sampled from the album art (cached per image)."""
+        if not isinstance(album_art, Image.Image):
+            return None
+        cache = getattr(self, "_shimmer_art_cache", None)
+        if cache is not None and cache[0] == id(album_art):
+            return cache[1]
+        picks = None
+        try:
+            import colorsys
+            thumb = album_art.convert("RGB").resize((48, 48), Image.Resampling.BILINEAR)
+            quant = thumb.quantize(colors=8, method=Image.Quantize.MEDIANCUT)
+            pal = quant.getpalette() or []
+            scored = []
+            for count, pi in quant.getcolors() or []:
+                rgb = tuple(pal[pi * 3: pi * 3 + 3])
+                if len(rgb) < 3:
+                    continue
+                _h, sat, val = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+                # Population matters, but a vivid accent beats a large grey or near-black field.
+                scored.append((count * (0.12 + sat) * (0.25 + val), rgb))
+            scored.sort(reverse=True)
+            picks = []
+            for _score, rgb in scored:
+                if all(sum((a - b) ** 2 for a, b in zip(rgb, p)) > 48 ** 2 for p in picks):
+                    picks.append(rgb)
+                if len(picks) == 3:
+                    break
+        except Exception:
+            picks = None
+        self._shimmer_art_cache = (id(album_art), picks or None)
+        return picks or None
+
+    def _update_shimmer_palette(self, accent, sec, album_art=None):
+        """Eases the shimmer palette toward the album's accents (or accent/secondary without art)."""
+        art = self._album_accent_colors(album_art) if self.auto_sync_colors else None
+        if art:
+            # Lead with the sampled colour nearest the line's accent so duet switches still read.
+            lead = min(art, key=lambda c: sum((a - b) ** 2 for a, b in zip(c, accent)))
+            rest = [c for c in art if c is not lead]
+            target = [lead] + rest
+        else:
+            target = [accent, sec]
+        if len(target) < 3:
+            target = target + [_lerp_color(target[0], target[-1], 0.5)]
+            target[2] = _lerp_color(target[2], (255, 255, 255), 0.35)
+        target = [self._shimmer_vivid(c) for c in target[:3]]
+        cur = getattr(self, "_shimmer_palette", None)
+        if not cur:
+            self._shimmer_palette = target
+        else:
+            self._shimmer_palette = [_lerp_color(c, t, 0.12) for c, t in zip(cur, target)]
+
+    def _shimmer_strip(self, width: int, anim_t: float, tone: float = 0.0):
+        """One RGB row: a looping album-colour gradient with a soft white sheen sweeping left to right."""
+        pal = getattr(self, "_shimmer_palette", None) or [(236, 72, 153), (139, 92, 246), (255, 180, 220)]
+        if tone > 0.0:
+            pal = [_lerp_color(c, (255, 255, 255), tone) for c in pal]
+        elif tone < 0.0:
+            pal = [_lerp_color(c, (0, 0, 0), -tone) for c in pal]
+        n = len(pal)
+        w = max(1, int(width))
+        period = max(90.0, w * 1.15)
+        drift = anim_t * 0.20
+        sweep = 1.55
+        band_w = max(10.0, w * 0.20)
+        bx = ((anim_t % sweep) / sweep) * (w + band_w * 4.0) - band_w * 2.0
+        sheen = (255, 255, 255) if tone >= 0.0 else _lerp_color(pal[0], (255, 255, 255), 0.55)
+        inv_bw = 1.0 / band_w
+        row = bytearray(w * 3)
+        for x in range(w):
+            p = ((x / period + drift) % 1.0) * n
+            i0 = int(p)
+            f = p - i0
+            f = f * f * (3.0 - 2.0 * f)
+            c0, c1 = pal[i0 % n], pal[(i0 + 1) % n]
+            dx = (x - bx) * inv_bw
+            k = math.exp(-dx * dx) * 0.78 if -3.5 < dx < 3.5 else 0.0
+            o = x * 3
+            for ch in range(3):
+                v = c0[ch] + (c1[ch] - c0[ch]) * f
+                row[o + ch] = int(v + (sheen[ch] - v) * k)
+        return Image.frombytes("RGB", (w, 1), bytes(row))
+
+    def _shimmer_mask(self, text, font, anchor=None):
+        """Glyph coverage mask plus its offset from the draw origin, matching _stamp_text placement."""
+        if needs_complex_shaping(text):
+            mask = shape_render_mask(text, int(getattr(font, "size", 24)), font_is_bold(font))
+            if mask is not None:
+                return mask, 0, 0
+        f_use = self._safe_font(font, text)
+        key = (text, id(f_use), anchor)
+        cache = getattr(self, "_shimmer_mask_cache", None)
+        if cache is None:
+            cache = self._shimmer_mask_cache = {}
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        scratch = ImageDraw.Draw(Image.new("L", (2, 2)))
+        bb = scratch.textbbox((0, 0), text, font=f_use, anchor=anchor)
+        mask = Image.new("L", (max(1, bb[2] - bb[0]), max(1, bb[3] - bb[1])), 0)
+        ImageDraw.Draw(mask).text((-bb[0], -bb[1]), text, font=f_use, fill=255, anchor=anchor)
+        if len(cache) > 160:
+            cache.clear()
+        cache[key] = (mask, bb[0], bb[1])
+        return cache[key]
+
+    def _shimmer_fill(self, mask, anim_t: float, alpha: int = 255, tone: float = 0.0):
+        """Colours a glyph mask with the sweeping album gradient."""
+        w, h = mask.size
+        patch = self._shimmer_strip(w, anim_t, tone).resize((w, h), Image.Resampling.NEAREST).convert("RGBA")
+        a = max(0, min(255, int(alpha)))
+        patch.putalpha(mask if a >= 252 else mask.point(lambda p: (p * a) // 255))
+        return patch
+
+    def _stamp_shimmer(self, canvas_img, x, y, text, font, alpha: int = 255, anim_t: float = 0.0,
+                       shadow_alpha: int = 0, tone: float = 0.0, anchor=None):
+        """Drop-in for _stamp_text on the active word: same placement, gradient shimmer fill."""
+        if not text or canvas_img is None:
+            return
+        mask, ox, oy = self._shimmer_mask(text, font, anchor)
+        if shadow_alpha > 0:
+            self._composite_clamped(canvas_img, self._tint_mask_rgba(mask, (0, 0, 0, shadow_alpha)), int(x + ox) + 1, int(y + oy) + 2)
+        self._composite_clamped(canvas_img, self._shimmer_fill(mask, anim_t, alpha, tone), int(x + ox), int(y + oy))
+
+    def _shimmer_overlay(self, patch, anim_t: float, tone: float = 0.0):
+        """Recolours an already-rendered white glyph patch with the shimmer (keeps its alpha)."""
+        grad = self._shimmer_strip(patch.width, anim_t, tone).resize(patch.size, Image.Resampling.NEAREST).convert("RGBA")
+        return ImageChops.multiply(patch, grad)
 
     def _smooth_playhead(self, raw_pos: float, playing: bool, dt: float) -> float:
         """Absorbs coarse player timeline reports so word progress moves continuously.
@@ -3060,7 +3203,8 @@ class SyncedLyricsOverlay:
     def _draw_word_with_opt_icon(
         self, canvas_img, draw, cx_center, y_center, word_text, font, fill_rgba,
         ico=None, emoji_font=None, accent_rgb=(236, 72, 153), is_active=True,
-        shadow_a=210, glow_draw=None, glow_col=None, lit_ratio=None, lit_rgba=None, glow_img=None
+        shadow_a=210, glow_draw=None, glow_col=None, lit_ratio=None, lit_rgba=None, glow_img=None,
+        shimmer_t=None, shimmer_tone=0.0
     ):
         ox, oy, tw, th, is_sh, f_use = self._text_box(draw, word_text, font)
         iw = self._icon_width(draw, ico, emoji_font)
@@ -3069,7 +3213,10 @@ class SyncedLyricsOverlay:
         y = int(y_center - (oy + th * 0.5))
         if glow_draw is not None and glow_col is not None:
             self._stamp_text(glow_img, glow_draw, x, y, word_text, f_use if not is_sh else font, glow_col)
-        self._stamp_text(canvas_img, draw, x, y, word_text, f_use if not is_sh else font, fill_rgba, shadow_alpha=shadow_a, lit_ratio=lit_ratio, lit_rgba=lit_rgba)
+        if shimmer_t is not None and canvas_img is not None:
+            self._stamp_shimmer(canvas_img, x, y, word_text, f_use if not is_sh else font, fill_rgba[3], shimmer_t, shadow_alpha=shadow_a, tone=shimmer_tone)
+        else:
+            self._stamp_text(canvas_img, draw, x, y, word_text, f_use if not is_sh else font, fill_rgba, shadow_alpha=shadow_a, lit_ratio=lit_ratio, lit_rgba=lit_rgba)
         if iw and emoji_font and canvas_img is not None:
             patch = self._get_tinted_icon(ico, emoji_font, accent_rgb, is_active)
             if patch is not None:
@@ -3150,7 +3297,10 @@ class SyncedLyricsOverlay:
             if is_act and gd is not None:
                 self._stamp_text(glow_layer, gd, tx, ty, w, f_draw, (*w_acc[:3], 235))
 
-            self._stamp_text(canvas_img, draw, tx, ty, w, f_draw, col, shadow_alpha=215)
+            if is_act and canvas_img is not None:
+                self._stamp_shimmer(canvas_img, tx, ty, w, f_draw, col[3], anim_t, shadow_alpha=215)
+            else:
+                self._stamp_text(canvas_img, draw, tx, ty, w, f_draw, col, shadow_alpha=215)
             cx += ww
             if iw and fe_use and canvas_img is not None:
                 ico_dy = int(-2 * math.sin(anim_t * 2.8)) if is_act else 0
@@ -3931,7 +4081,6 @@ class SyncedLyricsOverlay:
                 alpha = int(195 + 60 * trans_u)
                 f_w = self._get_font("bold", sz)
                 base_rgb = _lerp_color((195, 208, 232), accent, 0.42)
-                lit_rgb = _lerp_color((255, 250, 224), (255, 255, 255), trans_u)
                 # Render active word on an isolated tiny patch and wipe smoothly across its pixel width
                 ox_t, oy_t, ww_t, wh_t, is_sh_t, f_u_t = self._text_box(td, display_word, f_w)
                 if ww_t > 0 and wh_t > 0:
@@ -3940,8 +4089,9 @@ class SyncedLyricsOverlay:
                     lit_p = Image.new("RGBA", (pw_c, ph_c), (0, 0, 0, 0))
                     self._stamp_text(base_p, ImageDraw.Draw(base_p), 4 - (0 if is_sh_t else ox_t), 4 - (0 if is_sh_t else oy_t),
                                      display_word, f_u_t if not is_sh_t else f_w, (*base_rgb, int(alpha * 0.86)), shadow_alpha=0)
-                    self._stamp_text(lit_p, ImageDraw.Draw(lit_p), 4 - (0 if is_sh_t else ox_t), 4 - (0 if is_sh_t else oy_t),
-                                     display_word, f_u_t if not is_sh_t else f_w, (*lit_rgb, alpha), shadow_alpha=0)
+                    self._stamp_shimmer(lit_p, 4 - (0 if is_sh_t else ox_t), 4 - (0 if is_sh_t else oy_t),
+                                        display_word, f_u_t if not is_sh_t else f_w, alpha, anim_t,
+                                        tone=0.30 * (1.0 - trans_u))
                     split_x = max(0, min(pw_c, int(round(4 + ww_t * max(0.0, min(1.0, word_prog))))))
                     combined_p = base_p.copy()
                     if split_x > 0:
@@ -4296,7 +4446,8 @@ class SyncedLyricsOverlay:
             img.alpha_composite(trail, (int(W * 0.5 - trail_w * 0.5 + shake - t_pad * scale),
                                         int(H * 0.615 - trail_h * 0.5 - t_pad_y * scale)))
 
-        img.alpha_composite(projected, (x0, y0))
+        # Bloom's hero glyph is baked white; tint it with the pale shimmer at its projected size.
+        img.alpha_composite(self._shimmer_overlay(projected, anim_t, tone=0.40), (x0, y0))
         # Keep baking the next word's patch and streak from here on, so the frame that starts
         # the next word is already a cache hit instead of a one-off 60-120 ms build.
         self._bloom_prefetch(W, H, accent, words, w_idx)
@@ -4310,7 +4461,7 @@ class SyncedLyricsOverlay:
             return img
         w_idx = max(0, min(len(words) - 1, w_idx))
         line_txt = " ".join(w["word"] for w in words)
-        key = (W, H, tuple(accent), tuple(sec), tuple(text_col), id(album_art), line_txt, w_idx, round(self.font_scale, 3), round(w_u, 3))
+        key = (W, H, tuple(accent), tuple(sec), tuple(text_col), id(album_art), line_txt, w_idx, round(self.font_scale, 3), round(w_u, 3), int(anim_t * 60))
         if getattr(self, "_kara_key", None) == key and getattr(self, "_kara_plate", None) is not None:
             img.paste(self._kara_plate, (0, 0))
             return img
@@ -4373,22 +4524,8 @@ class SyncedLyricsOverlay:
                 if len(mask_cache) >= 96:
                     mask_cache.clear()
                 mask_cache[mask_key] = glyph_mask
-            sweep = Image.linear_gradient("L").rotate(90).resize(glyph_mask.size, Image.Resampling.BILINEAR)
-            sweep = ImageChops.offset(sweep, int(anim_t * 88) % max(1, glyph_mask.width), 0)
-            gradient = ImageOps.colorize(
-                sweep,
-                black=_lerp_color(accent, (255, 255, 255), 0.30),
-                white=_lerp_color(sec, (255, 255, 255), 0.74),
-            ).convert("RGBA")
-            gradient.putalpha(glyph_mask.point(lambda p: int(p * max(0, min(255, alpha)) / 255)))
-            band_w = max(5, glyph_mask.width // 9)
-            band_x = int(((anim_t % 2.4) / 2.4) * (glyph_mask.width + band_w)) - band_w
-            band = Image.new("L", glyph_mask.size, 0)
-            ImageDraw.Draw(band).rectangle((band_x, 0, band_x + band_w, glyph_mask.height), fill=92)
-            band = ImageChops.multiply(band.filter(ImageFilter.GaussianBlur(5)), glyph_mask)
-            shine = Image.new("RGBA", glyph_mask.size, (255, 255, 255, 0))
-            shine.putalpha(band)
-            gradient = Image.alpha_composite(gradient, shine)
+            # Light tone: the album wash behind Karaoke is already saturated, so the word stays pale.
+            gradient = self._shimmer_fill(glyph_mask, anim_t, alpha, tone=0.45)
             img.alpha_composite(gradient, (int(cxp - gradient.width * 0.5), int(cyp - gradient.height * 0.5)))
 
         def _word_glow(txt, font, col):
@@ -4603,7 +4740,10 @@ class SyncedLyricsOverlay:
                 if is_act:
                     sustain_glow = 0.72 + 0.28 * (0.5 + 0.5 * math.sin(anim_t * 3.5)) * (0.4 + 0.6 * w_u)
                     self._stamp_text(glow_layer, gd, tx, ty, w_txt, f_v, (*accent, int(236 * pop_u * sustain_glow)))
-                self._draw_text_shadow(d, tx, ty, w_txt, f_v, col, shadow_alpha=215 if is_act else 155, canvas_img=img)
+                if is_act:
+                    self._stamp_shimmer(img, tx, ty, w_txt, f_v, alpha, anim_t, shadow_alpha=215)
+                else:
+                    self._draw_text_shadow(d, tx, ty, w_txt, f_v, col, shadow_alpha=155, canvas_img=img)
                 if iw and fe_v:
                     patch = self._get_tinted_icon(ico, fe_v, accent, is_active=is_act)
                     if patch is not None:
@@ -4667,7 +4807,7 @@ class SyncedLyricsOverlay:
                 self._draw_word_with_opt_icon(
                     img, d, nx, wy + dir_y * int(22 * s), words[i]["word"], f_b, col, shadow_a=185,
                     glow_draw=gd if is_cur else None, glow_col=(*accent, 210) if is_cur else None,
-                    glow_img=glow_layer
+                    glow_img=glow_layer, shimmer_t=anim_t if is_cur else None
                 )
 
             glow_blur = glow_layer.filter(ImageFilter.GaussianBlur(radius=9))
@@ -4743,9 +4883,13 @@ class SyncedLyricsOverlay:
             glow_draw.rounded_rectangle([tw_d + 15, 8, tw_d + 30, th_d + 12], radius=4, fill=(239, 68, 68, 110))
             code_glow = code_glow.filter(ImageFilter.GaussianBlur(radius=max(4, int(9 * s))))
             self._composite_clamped(img, code_glow, sx - 12, ty - 8)
-            self._draw_text_shadow(d, sx, ty, display_str if show_ico else cur_typed, fd_u,
-                                   (240, 246, 255, 245) if show_ico else (78, 161, 255, 255),
-                                   shadow_alpha=185 if show_ico else 195, canvas_img=img)
+            if show_ico:
+                # Keep the "// " comment prefix plain; only the sung token shimmers.
+                self._draw_text_shadow(d, sx, ty, prefix, fd_u, (240, 246, 255, 245), shadow_alpha=185, canvas_img=img)
+                tok_x = sx + int(round(fd_u.getlength(prefix)))
+                self._stamp_shimmer(img, tok_x, ty, cur_typed, fd_u, 245, anim_t, shadow_alpha=185)
+            else:
+                self._stamp_shimmer(img, sx, ty, cur_typed, fd_u, 255, anim_t, shadow_alpha=195)
             d.rectangle([cx, ty + 2, cx + 11, ty + th_d + 2], fill=(239, 68, 68, cur_a))
             return img
 
@@ -4785,7 +4929,8 @@ class SyncedLyricsOverlay:
             self._draw_word_with_opt_icon(
                 img, d, W * 0.5 + shake_x, H * 0.49 + shake_y, wobj["word"], f_flash, (*word_col, 255),
                 ico=ico, emoji_font=f_em, accent_rgb=accent, is_active=True,
-                shadow_a=235, glow_draw=gd, glow_col=(255, 255, 255, int(185 + 70 * flash_k)), glow_img=glow_layer
+                shadow_a=235, glow_draw=gd, glow_col=(255, 255, 255, int(185 + 70 * flash_k)), glow_img=glow_layer,
+                shimmer_t=anim_t, shimmer_tone=0.85 * flash_k
             )
             if next_text:
                 self._draw_centered_with_shadow(d, int(H * 0.70), next_text[:60], f_sub, (190, 200, 215, 135), canvas_img=img)
@@ -4830,7 +4975,7 @@ class SyncedLyricsOverlay:
                     self._composite_clamped(wall, halo, px0 - 12, py0 - 10)
                     wd = ImageDraw.Draw(wall)
                     wd.rounded_rectangle([px0, py0, px0 + tw + 28, py0 + th + 16], radius=6, fill=(244, 247, 255, 248))
-                    self._stamp_text(wall, wd, tx, ty, w_txt, f_ship, (14, 17, 24, 255))
+                    self._stamp_shimmer(wall, tx, ty, w_txt, f_ship, 255, anim_t, tone=-0.42)
                 else:
                     f_ship = self._safe_font(self._get_font("bold" if rel_o < 0 else "reg", int(pt_b * s)), w_txt)
                     ox, oy, tw, th, is_sh, _ = self._text_box(wd, w_txt, f_ship)
@@ -4945,7 +5090,8 @@ class SyncedLyricsOverlay:
                     f_w = self._get_font("bold", int(30 * min(1.6, s)))
                     self._draw_word_with_opt_icon(
                         img, d, nx, ny - int(22 * min(1.5, s)), wobj["word"], f_w, (255, 255, 255, 255),
-                        shadow_a=235, glow_draw=gd, glow_col=(*accent, 238), glow_img=glow_layer
+                        shadow_a=235, glow_draw=gd, glow_col=(*accent, 238), glow_img=glow_layer,
+                        shimmer_t=anim_t
                     )
                 elif is_done:
                     d.ellipse([nx - 4, ny - 4, nx + 4, ny + 4], fill=(*accent, 235))
