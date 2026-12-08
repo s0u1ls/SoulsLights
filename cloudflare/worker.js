@@ -46,7 +46,14 @@ export default {
       const body = await request.json().catch(() => ({}));
       const os = String(body.os || "").toLowerCase().includes("mac") ? "macos" : "windows";
       const dls = JSON.parse((await kv.get("downloads")) || "[]");
-      dls.unshift({ os, ip, user_agent: ua, ts: now });
+      dls.unshift({
+        os,
+        user_name: String(body.user_name || "").slice(0, 80),
+        instagram: String(body.instagram || "").slice(0, 80),
+        ip,
+        user_agent: ua,
+        ts: now,
+      });
       await kv.put("downloads", JSON.stringify(dls.slice(0, 200)));
       const k = os === "macos" ? "mac_downloads" : "win_downloads";
       await kv.put(k, String(Number((await kv.get(k)) || "0") + 1));

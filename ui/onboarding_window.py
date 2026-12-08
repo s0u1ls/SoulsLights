@@ -22,11 +22,11 @@ class OnboardingWindow(ctk.CTk):
             frame, text="Welcome to SoulsLights", font=("Segoe UI", 20, "bold"), text_color="#f4f4ff"
         ).pack(pady=(20, 4))
         ctk.CTkLabel(
-            frame, text="Enter your name and Instagram ID to get started.", font=("Segoe UI", 12), text_color="#9a9ab8"
+            frame, text="Please enter your proper first name and Instagram ID.", font=("Segoe UI", 12), text_color="#9a9ab8"
         ).pack(pady=(0, 16))
 
         self.name_entry = ctk.CTkEntry(
-            frame, placeholder_text="Your Name", height=38, fg_color="#0e0e18", border_color="#2e2e4a"
+            frame, placeholder_text="First Name", height=38, fg_color="#0e0e18", border_color="#2e2e4a"
         )
         self.name_entry.pack(fill="x", padx=24, pady=(0, 10))
 
@@ -55,10 +55,10 @@ class OnboardingWindow(ctk.CTk):
         name = self.name_entry.get().strip()
         ig = self.ig_entry.get().strip().lstrip("@")
         if not name:
-            self.err_label.configure(text="Please enter your name.")
+            self.err_label.configure(text="Please enter your proper first name.")
             return
         if not ig:
-            self.err_label.configure(text="Please enter your Instagram ID.")
+            self.err_label.configure(text="Please enter your proper Instagram ID.")
             return
         self.config_mgr.config["user_profile"] = {"name": name, "instagram": f"@{ig}"}
         self.config_mgr.save()

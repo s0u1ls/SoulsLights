@@ -142,7 +142,7 @@
         </div>
         <div class="scroll" style="max-height:360px">
           <table>
-            <thead><tr><th>Time</th><th>Build</th><th>IP</th></tr></thead>
+            <thead><tr><th>Time</th><th>User / Instagram</th><th>Build</th><th>IP</th></tr></thead>
             <tbody id="dlBody"></tbody>
           </table>
         </div>
@@ -275,9 +275,10 @@ function renderLogs(){
   document.getElementById("visBody").innerHTML = (statsData.visits || []).map(v =>
     `<tr><td>${esc(v.ts)}</td><td>${esc(v.ip)}</td><td style="max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(v.page)} • ${esc(v.user_agent)}</td></tr>`
   ).join("");
-  document.getElementById("dlBody").innerHTML = (statsData.downloads || []).map(d =>
-    `<tr><td>${esc(d.ts)}</td><td><b>${d.os === 'macos' ? 'macOS .dmg' : 'Windows .exe'}</b></td><td>${esc(d.ip)}</td></tr>`
-  ).join("");
+  document.getElementById("dlBody").innerHTML = (statsData.downloads || []).map(d => {
+    const who = d.user_name ? `<b>${esc(d.user_name)}</b>${d.instagram ? ` <span style="color:var(--muted)">(${esc(d.instagram)})</span>` : ""}` : `<span style="color:var(--muted)">—</span>`;
+    return `<tr><td>${esc(d.ts)}</td><td>${who}</td><td><b>${d.os === 'macos' ? 'macOS .dmg' : 'Windows .exe'}</b></td><td>${esc(d.ip)}</td></tr>`;
+  }).join("");
 }
 
 async function tokAction(action, token = "", count = 10){

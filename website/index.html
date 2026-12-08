@@ -2377,6 +2377,18 @@
     trackEvent('/api/track/visit', { page: location.pathname, referrer: document.referrer });
 
     </script>
+    <div id="preDlModal" style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(6,6,12,0.75); backdrop-filter:blur(8px); align-items:center; justify-content:center; padding:16px;">
+      <div style="background:#141422; color:#f4f4ff; border:1px solid #2a2a42; border-radius:20px; max-width:410px; width:100%; padding:24px; position:relative; box-shadow:0 24px 60px rgba(0,0,0,0.55); font-family:Inter,system-ui,-apple-system,sans-serif;">
+        <button onclick="closePreDlModal()" aria-label="Close" style="position:absolute; top:14px; right:14px; width:30px; height:30px; border-radius:50%; border:none; background:#1f1f33; color:#cbd5e1; font-size:15px; cursor:pointer;">✕</button>
+        <h3 style="margin:0 0 6px; font-size:20px; font-weight:800;">Before you download</h3>
+        <p style="margin:0 0 16px; font-size:13px; color:#9ca3af; line-height:1.45;">Please enter your <b>proper first name</b> and <b>Instagram ID</b>. You will be asked for the same when launching the app.</p>
+        <input id="preDlName" placeholder="First Name" style="width:100%; box-sizing:border-box; padding:11px 13px; border-radius:10px; border:1px solid #2e2e4a; background:#0d0d17; color:#fff; font-size:14px; margin-bottom:10px; outline:none;">
+        <input id="preDlIg" placeholder="Instagram ID (e.g. @username)" style="width:100%; box-sizing:border-box; padding:11px 13px; border-radius:10px; border:1px solid #2e2e4a; background:#0d0d17; color:#fff; font-size:14px; margin-bottom:8px; outline:none;">
+        <div id="preDlErr" style="color:#f87171; font-size:12px; min-height:18px; margin-bottom:10px;"></div>
+        <button onclick="submitPreDl()" style="width:100%; padding:12px; border-radius:999px; border:none; background:#7c3aed; color:#fff; font-size:14px; font-weight:700; cursor:pointer;">Continue &amp; Download</button>
+      </div>
+    </div>
+
     <div id="dlModal" style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(6,6,12,0.72); backdrop-filter:blur(8px); align-items:center; justify-content:center; padding:16px;">
       <div style="background:#ffffff; color:#111827; border-radius:22px; max-width:440px; width:100%; padding:26px 24px 22px; position:relative; box-shadow:0 24px 60px rgba(0,0,0,0.45); font-family:Inter,system-ui,-apple-system,sans-serif; text-align:center;">
         <button onclick="closeDlModal()" aria-label="Close" style="position:absolute; top:14px; right:14px; width:30px; height:30px; border-radius:50%; border:none; background:#f3f4f6; color:#374151; font-size:16px; cursor:pointer; display:flex; align-items:center; justify-content:center;">✕</button>
@@ -2439,12 +2451,34 @@
     }
     function closeDlModal() { document.getElementById('dlModal').style.display = 'none'; }
 
+    let pendingDl = { isMac: false, url: '' };
+    function closePreDlModal() { document.getElementById('preDlModal').style.display = 'none'; }
+    function submitPreDl() {
+      const name = document.getElementById('preDlName').value.trim();
+      const igRaw = document.getElementById('preDlIg').value.trim().replace(/^@+/, '');
+      const err = document.getElementById('preDlErr');
+      if (!name) { err.textContent = 'Please enter your proper first name.'; return; }
+      if (!igRaw) { err.textContent = 'Please enter your proper Instagram ID.'; return; }
+      err.textContent = '';
+      const ig = '@' + igRaw;
+      closePreDlModal();
+      trackEvent('/api/track/download', { os: pendingDl.isMac ? 'macos' : 'windows', user_name: name, instagram: ig });
+      showToast('⬇️', `Starting direct ${pendingDl.isMac ? 'macOS (.dmg)' : 'Windows (.exe)'} download...`);
+      const tmp = document.createElement('a');
+      tmp.href = pendingDl.url;
+      tmp.setAttribute('download', '');
+      document.body.appendChild(tmp);
+      tmp.click();
+      tmp.remove();
+      openDlModal(pendingDl.isMac, pendingDl.url);
+    }
+
     document.querySelectorAll('a[download]').forEach(a => {
       a.addEventListener('click', (e) => {
-        const isMac = a.href.endsWith('.dmg');
-        trackEvent('/api/track/download', { os: isMac ? 'macos' : 'windows' });
-        showToast('⬇️', `Starting direct ${isMac ? 'macOS (.dmg)' : 'Windows (.exe)'} download...`);
-        openDlModal(isMac, a.href);
+        e.preventDefault();
+        pendingDl = { isMac: a.href.endsWith('.dmg'), url: a.href };
+        document.getElementById('preDlErr').textContent = '';
+        document.getElementById('preDlModal').style.display = 'flex';
       });
     });
 
