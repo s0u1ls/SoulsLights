@@ -13,7 +13,7 @@ class GlobalHotkeys:
 
 
 class _NoopGlobalHotkeys:
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None):
+    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None):
         pass
 
     def start(self):
@@ -24,11 +24,14 @@ class _NoopGlobalHotkeys:
 
 
 class _WinGlobalHotkeys:
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None):
+    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None):
         self.on_toggle_edge = on_toggle_edge
         self.on_toggle_lyrics = on_toggle_lyrics
         self.on_show_window = on_show_window
         self.on_toggle_backdrop = on_toggle_backdrop
+        self.on_cycle_style = on_cycle_style
+        self.on_toggle_mini_opacity = on_toggle_mini_opacity
+        self.on_toggle_lock = on_toggle_lock
         self.running = False
         self.thread = None
         self.thread_id = None
@@ -68,8 +71,8 @@ class _WinGlobalHotkeys:
         user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
 
         MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0002, 0x0004, 0x4000
-        HOTKEY_ID_EDGE, HOTKEY_ID_LYRICS, HOTKEY_ID_STAGE, HOTKEY_ID_BACKDROP = 101, 102, 103, 104
-        VK_L, VK_V, VK_U, VK_B = 0x4C, 0x56, 0x55, 0x42
+        HOTKEY_ID_EDGE, HOTKEY_ID_LYRICS, HOTKEY_ID_STAGE, HOTKEY_ID_BACKDROP, HOTKEY_ID_STYLE, HOTKEY_ID_OPACITY, HOTKEY_ID_LOCK = 101, 102, 103, 104, 105, 106, 107
+        VK_L, VK_V, VK_U, VK_B, VK_K, VK_O, VK_P = 0x4C, 0x56, 0x55, 0x42, 0x4B, 0x4F, 0x50
         WM_HOTKEY = 0x0312
 
         self.thread_id = kernel32.GetCurrentThreadId()
@@ -77,6 +80,9 @@ class _WinGlobalHotkeys:
         user32.RegisterHotKey(None, HOTKEY_ID_LYRICS, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_V)
         user32.RegisterHotKey(None, HOTKEY_ID_STAGE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_U)
         user32.RegisterHotKey(None, HOTKEY_ID_BACKDROP, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_B)
+        user32.RegisterHotKey(None, HOTKEY_ID_STYLE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_K)
+        user32.RegisterHotKey(None, HOTKEY_ID_OPACITY, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_O)
+        user32.RegisterHotKey(None, HOTKEY_ID_LOCK, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_P)
 
         msg = wintypes.MSG()
         while self.running:
@@ -93,6 +99,12 @@ class _WinGlobalHotkeys:
                     self.on_show_window()
                 elif hk_id == HOTKEY_ID_BACKDROP and self.on_toggle_backdrop:
                     self.on_toggle_backdrop()
+                elif hk_id == HOTKEY_ID_STYLE and self.on_cycle_style:
+                    self.on_cycle_style()
+                elif hk_id == HOTKEY_ID_OPACITY and self.on_toggle_mini_opacity:
+                    self.on_toggle_mini_opacity()
+                elif hk_id == HOTKEY_ID_LOCK and self.on_toggle_lock:
+                    self.on_toggle_lock()
 
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
@@ -101,16 +113,22 @@ class _WinGlobalHotkeys:
         user32.UnregisterHotKey(None, HOTKEY_ID_LYRICS)
         user32.UnregisterHotKey(None, HOTKEY_ID_STAGE)
         user32.UnregisterHotKey(None, HOTKEY_ID_BACKDROP)
+        user32.UnregisterHotKey(None, HOTKEY_ID_STYLE)
+        user32.UnregisterHotKey(None, HOTKEY_ID_OPACITY)
+        user32.UnregisterHotKey(None, HOTKEY_ID_LOCK)
 
 
 class _MacGlobalHotkeys:
     """macOS Carbon HIToolbox + AppKit hotkey listener for Ctrl+Shift+L/V/U/B."""
 
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None):
+    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None):
         self.on_toggle_edge = on_toggle_edge
         self.on_toggle_lyrics = on_toggle_lyrics
         self.on_show_window = on_show_window
         self.on_toggle_backdrop = on_toggle_backdrop
+        self.on_cycle_style = on_cycle_style
+        self.on_toggle_mini_opacity = on_toggle_mini_opacity
+        self.on_toggle_lock = on_toggle_lock
         self._running = False
         self._hotkey_refs = []
         self._handler_ref = None
@@ -136,6 +154,12 @@ class _MacGlobalHotkeys:
             self.on_show_window()
         elif hk_id == 104 and self.on_toggle_backdrop:
             self.on_toggle_backdrop()
+        elif hk_id == 105 and self.on_cycle_style:
+            self.on_cycle_style()
+        elif hk_id == 106 and self.on_toggle_mini_opacity:
+            self.on_toggle_mini_opacity()
+        elif hk_id == 107 and self.on_toggle_lock:
+            self.on_toggle_lock()
 
     def _install_on_main(self):
         if not self._running:
@@ -193,7 +217,7 @@ class _MacGlobalHotkeys:
                 self._handler_ref = (carbon, handler_out)
                 mods = 0x1000 | 0x0200  # controlKey | shiftKey
                 # Carbon virtual keycodes: L=37, V=9, U=32, B=11
-                for hid, vk in ((101, 37), (102, 9), (103, 32), (104, 11)):
+                for hid, vk in ((101, 37), (102, 9), (103, 32), (104, 11), (105, 40), (106, 31), (107, 35)):
                     href = ctypes.c_void_p()
                     hk_id = EventHotKeyID(0x534C484B, hid)  # 'SLHK'
                     if carbon.RegisterEventHotKey(vk, mods, hk_id, target, 0, ctypes.byref(href)) == 0 and href.value:
@@ -213,7 +237,7 @@ class _MacGlobalHotkeys:
                         flags = event.modifierFlags()
                         if (flags & ctrl_shift) == ctrl_shift:
                             ch = str(event.charactersIgnoringModifiers() or "").lower()
-                            mp = {"l": 101, "v": 102, "u": 103, "b": 104}
+                            mp = {"l": 101, "v": 102, "u": 103, "b": 104, "k": 105, "o": 106, "p": 107}
                             if ch in mp:
                                 self._fire_id(mp[ch])
                     except Exception:

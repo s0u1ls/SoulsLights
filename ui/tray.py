@@ -47,6 +47,14 @@ def _get_mac_menu_cls(Foundation, objc):
             if self._mgr and self._mgr.on_toggle_backdrop:
                 self._mgr.on_toggle_backdrop()
 
+        def onCycleStyle_(self, _sender):
+            if self._mgr and self._mgr.on_cycle_style:
+                self._mgr.on_cycle_style()
+
+        def onToggleMiniOpacity_(self, _sender):
+            if self._mgr and self._mgr.on_toggle_mini_opacity:
+                self._mgr.on_toggle_mini_opacity()
+
         def onToggleLock_(self, _sender):
             if self._mgr:
                 self._mgr.on_toggle_lock_lyrics()
@@ -107,6 +115,8 @@ class SystemTrayManager:
         on_restart_engines,
         on_exit_all,
         on_toggle_backdrop=None,
+        on_cycle_style=None,
+        on_toggle_mini_opacity=None,
     ):
         self.on_show_dashboard = on_show_dashboard
         self.on_toggle_master = on_toggle_master
@@ -117,6 +127,8 @@ class SystemTrayManager:
         self.on_restart_engines = on_restart_engines
         self.on_exit_all = on_exit_all
         self.on_toggle_backdrop = on_toggle_backdrop
+        self.on_cycle_style = on_cycle_style
+        self.on_toggle_mini_opacity = on_toggle_mini_opacity
 
         self.icon = None
         self.thread = None
@@ -144,6 +156,10 @@ class SystemTrayManager:
         ]
         if self.on_toggle_backdrop:
             items.append(pystray.MenuItem("Cycle 2-Blob Backdrop", lambda: self.on_toggle_backdrop()))
+        if self.on_cycle_style:
+            items.append(pystray.MenuItem("Cycle Lyric Style", lambda: self.on_cycle_style()))
+        if self.on_toggle_mini_opacity:
+            items.append(pystray.MenuItem("Toggle Mini Player Opacity", lambda: self.on_toggle_mini_opacity()))
         items.extend([
             pystray.MenuItem("Lock Lyrics Position", lambda: self.on_toggle_lock_lyrics()),
             pystray.Menu.SEPARATOR,
@@ -214,6 +230,10 @@ class SystemTrayManager:
             _add("Toggle Synced Lyrics", "onToggleLyrics:")
             if self.on_toggle_backdrop:
                 _add("Cycle 2-Blob Backdrop", "onToggleBackdrop:")
+            if self.on_cycle_style:
+                _add("Cycle Lyric Style", "onCycleStyle:")
+            if self.on_toggle_mini_opacity:
+                _add("Toggle Mini Player Opacity", "onToggleMiniOpacity:")
             _add("Lock Lyrics Position", "onToggleLock:")
             menu.addItem_(AppKit.NSMenuItem.separatorItem())
 

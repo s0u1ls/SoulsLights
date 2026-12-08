@@ -355,11 +355,12 @@ class MobileCompanionServer:
             self.cfg_mgr.save_config()
             if self.engine:
                 self.engine.ambient_engine.set_gradient_mode(val)
-        elif act == "set_backdrop_style" and val in ("2-Blob Aura", "Video Reel", "Spinning Vinyl", "Music Video"):
+        elif act == "set_backdrop_style" and val in ("2-Blob Aura", "Lyrics Cutout", "Spinning Vinyl", "Music Video"):
             self.cfg_mgr.config["ambient"]["backdrop_style"] = val
             self.cfg_mgr.save_config()
             if self.engine:
                 self.engine.backdrop_engine.set_backdrop_style(val)
+                self.engine.lyrics_engine._dirty_style = True
             if val == "Music Video" and self.media_mon and hasattr(self.media_mon, "refresh_music_video"):
                 self.media_mon.refresh_music_video()
         elif act == "toggle_duet_split":

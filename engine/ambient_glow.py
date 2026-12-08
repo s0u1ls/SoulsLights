@@ -134,6 +134,7 @@ class AmbientGlowEngine:
 
         # Parameters
         self.glow_intensity = 1.2          # 0.0 .. 3.0
+        self.glow_style = "Rim"
         self.thickness_mode = "normal"     # subtle, normal, thick, immersive
         self.gradient_mode = "Multi Colors"# Multi Colors (or legacy 2 Colors), 1 Color
         self.animation_mode = "Water Drop"  # Water Drop, Liquid Flow, Neon Prism, Beat Pulse, Breathing
@@ -157,6 +158,7 @@ class AmbientGlowEngine:
         a = self.cfg_mgr.config.get("ambient", {})
         with self._lock:
             self.glow_intensity = float(a.get("glow_intensity", 1.2))
+            self.glow_style = str(a.get("glow_style", "Rim"))
             self.thickness_mode = str(a.get("thickness", "normal")).lower()
             self.gradient_mode = str(a.get("gradient_mode", "2 Colors"))
             am = str(a.get("animation_mode", "Water Drop"))
@@ -235,6 +237,14 @@ class AmbientGlowEngine:
             self._dirty_mask = True
             self._dirty_pixels = True
 
+    def set_glow_style(self, style: str):
+        style = style if style in ("Rim", "Edges", "Corners", "Sides") else "Rim"
+        with self._lock:
+            if self.glow_style != style:
+                self.glow_style = style
+                self._dirty_mask = True
+                self._dirty_pixels = True
+
     def set_thickness(self, mode_str: str):
         with self._lock:
             self.thickness_mode = str(mode_str).lower()
@@ -290,7 +300,7 @@ class AmbientGlowEngine:
         matched = [m for m in all_mons if m["device"] == target]
         return matched or all_mons[:1]
 
-    def _build_alpha_masks(self, w, h, thickness_mode, glow_val):
+    def _build_alpha_masks(self, w, h, thickness_mode, glow_val, glow_style="Rim"):
         """Precomputes crisp, non-hazy native-res rim masks with exponential falloff."""
         dpi_s = max(0.75, min(2.2, w / 1920.0))
         thick_cfg = {
@@ -389,9 +399,72 @@ class AmbientGlowEngine:
             base = base.point(lut_dim)
             surge = surge.point(lut_dim)
 
+        if glow_style in ("Edges", "Corners", "Sides"):
+            # Shaped styles replace the thin rim with a wide light field of their own:
+            #   Edges   - soft light pooled along every edge
+            #   Corners - light blooming out of the four corners
+            #   Sides   - smooth vertical lines of light down the left and right sides
+            # The razor rim is kept only where the field is lit, so it reads as the light source.
+            dim = (0.22 + 0.78 * glow_c) if glow_c < 1.0 else 1.0
+            fields = []
+            for is_surge in (False, True):
+                field = self._style_field(w, h, glow_style, glow_c, is_surge)
+                rim = ImageChops.multiply(core_hi, field.point(lambda p: min(255, p * 3)))
+                m = ImageChops.lighter(field, rim)
+                if dim < 1.0:
+                    m = m.point([int(i * dim) for i in range(256)])
+                fields.append(ImageChops.darker(m, corner_clip))
+            return fields[0], fields[1]
+
         base = ImageChops.darker(base, corner_clip)
         surge = ImageChops.darker(surge, corner_clip)
         return base, surge
+
+    def _style_field(self, w, h, glow_style, glow_c, surge=False):
+        """Wide alpha field for the Edges / Corners / Sides glow styles (built at half res)."""
+        hw, hh = max(64, w // 2), max(64, h // 2)
+        m = min(hw, hh)
+        reach = 0.75 + 0.35 * min(1.5, glow_c)
+        grow = 1.30 if surge else 1.0
+        gain = min(2.4, 1.05 + 0.30 * glow_c) * (1.18 if surge else 1.0)
+
+        if glow_style == "Edges":
+            f = _padded_inward_glow(hw, hh, max(4, m // 22), inset=0,
+                                    blur_r=max(4.0, m * 0.055 * reach * grow), gain=gain)
+            f = f.point([int(min(255, ((i / 255.0) ** 1.25) * 255)) for i in range(256)])
+
+        elif glow_style == "Corners":
+            f = Image.new("L", (hw, hh), 0)
+            fd = ImageDraw.Draw(f)
+            r = max(18, int(m * 0.18 * reach * grow))
+            for cx, cy in ((0, 0), (hw, 0), (0, hh), (hw, hh)):
+                fd.ellipse([cx - r, cy - r, cx + r, cy + r], fill=255)
+            f = f.filter(ImageFilter.GaussianBlur(radius=max(6, r * 0.50)))
+            f = f.point([int(min(255, ((i / 255.0) ** 1.35) * 255 * gain)) for i in range(256)])
+
+        else:  # Sides
+            band = max(6, int(hw * 0.05 * reach * grow))
+            row = Image.new("L", (hw, 1), 0)
+            px = row.load()
+            for x in range(min(int(band * 2.2), hw // 2)):
+                v = int(min(255, 255 * gain * math.exp(-3.0 * x / band)))
+                px[x, 0] = max(px[x, 0], v)
+                px[hw - 1 - x, 0] = max(px[hw - 1 - x, 0], v)
+            f = row.resize((hw, hh), Image.Resampling.BILINEAR)
+            # Taper the lines toward the top and bottom so they read as smooth strokes.
+            col = Image.new("L", (1, hh), 0)
+            cp = col.load()
+            taper = max(1, int(hh * 0.16))
+            for y in range(hh):
+                d = min(y, hh - 1 - y) / taper
+                t = min(1.0, d)
+                cp[0, y] = int(255 * (0.35 + 0.65 * t * t * (3 - 2 * t)))
+            f = ImageChops.multiply(f, col.resize((hw, hh), Image.Resampling.BILINEAR))
+
+        # Roll the faint tail down to exactly zero so the field ends inside the strip windows
+        # instead of being cut off by their inner edge.
+        f = f.point([0 if i < 6 else int(i * min(1.0, ((i - 6) / 30.0) ** 0.8)) for i in range(256)])
+        return f.resize((w, h), Image.Resampling.BILINEAR)
 
     def _build_color_frame(self, theta_img, palette, gradient_mode, phase_rad, anim_time, anim_mode, balance, bloom, peak):
         """Generates vivid N-color cyclic angular plasma RGB texture (and droplet/prism spatial alpha LUT)."""
@@ -637,16 +710,21 @@ class AmbientGlowEngine:
                 })
         ov["strip_wins"] = strip_wins
 
-    def _prepare_overlay_strips(self, ov, thick_mode, glow_val):
+    def _prepare_overlay_strips(self, ov, thick_mode, glow_val, glow_style="Rim"):
         w, h = ov["mon"]["w"], ov["mon"]["h"]
-        mb, ms = self._build_alpha_masks(w, h, thick_mode, glow_val)
+        mb, ms = self._build_alpha_masks(w, h, thick_mode, glow_val, glow_style)
         dpi_s = max(0.75, min(2.2, w / 1920.0))
-        mid_y = h // 2
-        depth = 0
-        for x in range(min(w // 3, int(260 * dpi_s))):
-            if ms.getpixel((x, mid_y)) > 0:
-                depth = x + 1
-        strip_px = max(int(36 * dpi_s), min(w // 3, h // 3, depth + 6))
+        # Smallest perimeter inset that holds every lit pixel of the surge mask, so wide
+        # styles (Corners blooms, Sides lines) are not clipped by the strip windows.
+        lit = ms.point(lambda p: 255 if p > 3 else 0)
+        lo, hi = int(36 * dpi_s), max(int(36 * dpi_s), min(w // 3, h // 3, int(340 * dpi_s)))
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if lit.crop((mid, mid, w - mid, h - mid)).getbbox() is None:
+                hi = mid
+            else:
+                lo = mid + 1
+        strip_px = max(int(36 * dpi_s), min(w // 3, h // 3, lo + 6))
         if strip_px != ov["strip_px"] or not ov["strip_wins"]:
             self._rebuild_strip_windows(ov, strip_px)
         ov["strip_px"] = strip_px
@@ -739,6 +817,7 @@ class AmbientGlowEngine:
 
                 target_pal = list(self.custom_palette) if self.override_album_color else [self.album_c1, self.album_c2]
                 glow_val = self.glow_intensity
+                glow_style = self.glow_style
                 thick_mode = self.thickness_mode
                 grad_mode = self.gradient_mode
                 anim_mode = self.animation_mode
@@ -820,7 +899,7 @@ class AmbientGlowEngine:
 
             if rebuild_mask:
                 for ov in overlays:
-                    self._prepare_overlay_strips(ov, thick_mode, glow_val)
+                    self._prepare_overlay_strips(ov, thick_mode, glow_val, glow_style)
                 self._sync_hwnd_cache(overlays)
                 force_pixels = True
 

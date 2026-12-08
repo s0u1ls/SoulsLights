@@ -8,7 +8,7 @@ import math
 import random
 import queue
 from copy import deepcopy
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageTk, ImageChops
 
 from core.config_manager import DEFAULT_CONFIG
 from core.platform_utils import (
@@ -61,7 +61,7 @@ STYLE_CATALOG = [
     ("Branches", "Motion scenes", "A glowing curve draws itself as each word lights a pin node.", (12, 56, 40), (48, 134, 88)),
     ("Web", "Motion scenes", "Each line spins into an orbital spiderweb around a silver spider.", (42, 26, 14), (176, 96, 36)),
     ("Constellation", "Motion scenes", "Full-line random starfield connected by glowing shooting stars.", (24, 20, 64), (92, 72, 146)),
-    ("Bloom", "Kinetic type", "One huge serif word smears across a dark neon bloom like a long-exposure photo.", (18, 8, 32), (168, 82, 196)),
+    ("Bloom", "Kinetic type", "One huge glowing word zooms up out of a vivid album-colour wash, the last words stacked above it.", (40, 16, 70), (236, 64, 110)),
     ("Karaoke", "Kinetic type", "Black-weight poster line on blurred album colour, active word lit with a caret.", (58, 12, 40), (232, 92, 150)),
     ("Native Design", "Phone screens", "Lyrics arrive live as a clean iOS message thread.", (12, 46, 84), (48, 118, 176)),
 ]
@@ -559,30 +559,46 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
 
     elif style_name == "Bloom":
         if radius:
-            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(9, 7, 14, 255))
+            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(40, 22, 150, 255))
         else:
-            d.rectangle([0, 0, w, h], fill=(9, 7, 14, 255))
+            d.rectangle([0, 0, w, h], fill=(40, 22, 150, 255))
         bloom_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         bd = ImageDraw.Draw(bloom_im)
-        bd.ellipse([-w * 0.20, h * 0.44, w * 0.62, h * 1.55], fill=(150, 60, 200, 175))
-        bd.ellipse([w * 0.46, -h * 0.42, w * 1.22, h * 0.55], fill=(190, 70, 170, 135))
+        bd.ellipse([-w * 0.45, -h * 0.10, w * 0.40, h * 1.10], fill=(240, 30, 80, 235))
+        bd.ellipse([w * 0.60, -h * 0.10, w * 1.45, h * 1.10], fill=(240, 30, 80, 220))
+        bd.ellipse([w * 0.15, -h * 0.70, w * 0.85, h * 0.30], fill=(255, 150, 50, 230))
         bloom_im = bloom_im.filter(ImageFilter.GaussianBlur(radius=max(4, int(h * 0.15))))
         img.alpha_composite(bloom_im, (0, 0))
+        if radius:
+            mask = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+            img.putalpha(Image.composite(img.getchannel("A"), mask, mask))
         d = ImageDraw.Draw(img)
-        f_ser = _load_font("georgiab.ttf", max(9, int((34 if is_hero else 19) * s)))
-        f_ser_sm = _load_font("georgia.ttf", max(6, int((11 if is_hero else 8) * s)))
-        smear_p = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(t_phase * 2.2))
-        d.text((cx, int(h * (0.30 if is_hero else 0.26))), "won't you kiss", font=f_ser_sm,
-               fill=(214, 208, 226, 158), anchor="mm")
-        for gi, gx in enumerate((30, 21, 13, 6)):
-            if not is_hero:
-                break
-            a_g = int((20 + gi * 16) * smear_p)
-            if a_g > 4:
-                d.text((cx - int(gx * s * smear_p), int(h * (0.60 if is_hero else 0.64))), "won't", font=f_ser,
-                       fill=(255, 252, 255, a_g), anchor="mm")
-        d.text((cx, int(h * (0.60 if is_hero else 0.64))), "won't", font=f_ser,
-               fill=(255, 252, 255, 238), anchor="mm")
+        f_big = _load_font("segoeuib.ttf", max(9, int((120 if is_hero else 30) * s)))
+        f_sm = _load_font("segoeuib.ttf", max(6, int((34 if is_hero else 10) * s)))
+        f_xs = _load_font("segoeuib.ttf", max(6, int((24 if is_hero else 8) * s)))
+        rise_p = 0.5 + 0.5 * math.sin(t_phase * 2.2)
+        y_word = int(h * 0.60)
+        d.text((cx + int((26 if is_hero else 7) * s), int(h * 0.27)), "would", font=f_xs,
+               fill=(240, 236, 252, 150), anchor="mm")
+        d.text((cx - int((18 if is_hero else 5) * s), int(h * 0.37)), "die for", font=f_sm,
+               fill=(240, 236, 252, 230), anchor="mm")
+        if is_hero:
+            # Zoom streak: faint ghosts below the word on their own layer (ImageDraw would
+            # overwrite the card's alpha instead of blending), softened and composited.
+            streak = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(streak)
+            for gi in range(5):
+                sd.text((cx, y_word + int((5 - gi) * 14 * s * rise_p)), "you", font=f_big,
+                        fill=(255, 255, 255, int((22 + gi * 14) * rise_p)), anchor="mm")
+            streak = streak.filter(ImageFilter.GaussianBlur(radius=max(2, int(5 * s))))
+            glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            ImageDraw.Draw(glow).text((cx, y_word), "you", font=f_big, fill=(255, 220, 240, 170), anchor="mm")
+            glow = glow.filter(ImageFilter.GaussianBlur(radius=max(4, int(18 * s))))
+            img.alpha_composite(streak)
+            img.alpha_composite(glow)
+            d = ImageDraw.Draw(img)
+        d.text((cx, y_word), "you", font=f_big, fill=(255, 255, 255, 245), anchor="mm")
 
     elif style_name == "Karaoke":
         if radius:
@@ -1986,6 +2002,75 @@ class UnifiedDashboard(ctk.CTk):
             cx += cw + gap_x
         return cy + ch
 
+    _GLOW_STYLE_CARDS = (
+        ("Rim", "A line of light", "running round the edge"),
+        ("Edges", "Light along", "every edge"),
+        ("Corners", "Out of the", "four corners"),
+        ("Sides", "Smooth lines down", "both sides"),
+    )
+
+    def _glow_style_thumb(self, style: str, tw: int, th: int, rgb) -> Image.Image:
+        """Small screen thumbnail showing where each edge-glow style lights up (cached)."""
+        cache = self.__dict__.setdefault("_glow_thumb_cache", {})
+        key = (style, tw, th, tuple(rgb))
+        if key in cache:
+            return cache[key]
+        r = 9
+        field = Image.new("L", (tw, th), 0)
+        fd = ImageDraw.Draw(field)
+        if style == "Rim":
+            fd.rounded_rectangle([1, 1, tw - 2, th - 2], radius=r, outline=255, width=2)
+            # little camera notch, as on the reference card
+            fd.rounded_rectangle([tw // 2 - 7, -4, tw // 2 + 7, 5], radius=4, outline=255, width=2)
+            field = ImageChops.lighter(field, field.filter(ImageFilter.GaussianBlur(2.2)))
+        elif style == "Edges":
+            ring = Image.new("L", (tw, th), 255)
+            ImageDraw.Draw(ring).rounded_rectangle([7, 7, tw - 8, th - 8], radius=r, fill=0)
+            field = ring.filter(ImageFilter.GaussianBlur(5))
+        elif style == "Corners":
+            rx, ry = int(tw * 0.17), int(th * 0.30)
+            for cx, cy in ((0, 0), (tw, 0), (0, th), (tw, th)):
+                fd.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=255)
+            field = field.filter(ImageFilter.GaussianBlur(6))
+        else:
+            fd.rectangle([0, 0, 5, th], fill=255)
+            fd.rectangle([tw - 6, 0, tw, th], fill=255)
+            field = field.filter(ImageFilter.GaussianBlur(4.5))
+        thumb = Image.new("RGBA", (tw, th), (20, 17, 26, 255))
+        thumb = Image.composite(Image.new("RGBA", (tw, th), (*rgb, 255)), thumb, field)
+        mask = _rounded_mask(tw, th, r)
+        out = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        out.paste(thumb, (0, 0), mask)
+        cache[key] = out
+        return out
+
+    def _draw_glow_style_cards(self, panel: Image.Image, x0: int, y0: int, max_w: int, cur_val: str, rgb, off_x: int, off_y: int, font_desc) -> int:
+        """Rim / Edges / Corners / Sides picker drawn as preview cards with a short description."""
+        n = len(self._GLOW_STYLE_CARDS)
+        gap = 8
+        cw = (max_w - gap * (n - 1)) // n
+        th = 56
+        f_title = _load_font("segoeuib.ttf", 13)
+        f_desc = _load_font("segoeui.ttf", 10)
+        for i, (val, l1, l2) in enumerate(self._GLOW_STYLE_CARDS):
+            cx = x0 + i * (cw + gap)
+            act_full = f"pop:glow_style:{val}"
+            is_sel = str(val) == str(cur_val)
+            is_hov = self._hovered_pop == act_full
+            thumb = self._glow_style_thumb(val, cw, th, rgb)
+            panel.alpha_composite(thumb, (cx, y0))
+            if is_sel or is_hov:
+                ring_c = (*rgb, 240) if is_sel else (216, 180, 254, 170)
+                panel.alpha_composite(_rounded_outline_overlay(cw, th, 9, ring_c, width=2 if is_sel else 1), (cx, y0))
+            else:
+                panel.alpha_composite(_rounded_outline_overlay(cw, th, 9, (255, 255, 255, 60)), (cx, y0))
+            d = ImageDraw.Draw(panel)
+            d.text((cx + 2, y0 + th + 6), val, font=f_title, fill=(255, 255, 255, 250 if is_sel else 225))
+            d.text((cx + 2, y0 + th + 24), l1, font=f_desc, fill=(214, 208, 228, 200))
+            d.text((cx + 2, y0 + th + 37), l2, font=f_desc, fill=(214, 208, 228, 200))
+            self._popover_hits.append((act_full, (off_x + cx, off_y + y0, off_x + cx + cw, off_y + y0 + th + 50)))
+        return y0 + th + 50
+
     def _render_popover(self):
         key = self._active_popover
         if not key:
@@ -2002,7 +2087,7 @@ class UnifiedDashboard(ctk.CTk):
         colors_list = list(amb.get("custom_colors") or [amb.get("color_1", "#6366F1"), amb.get("color_2", "#EC4899")])
         pop_w = 604 if key == "Glow" else 584
         extra_col_rows = max(0, (len(colors_list) + 2) // 13) if key == "Glow" else 0
-        pop_h = {"Lyrics": 650, "Glow": 612 + extra_col_rows * 30, "Screen": 566, "Options": 700}.get(key, 340)
+        pop_h = {"Lyrics": 650, "Glow": 698 + extra_col_rows * 30, "Screen": 566, "Options": 700}.get(key, 340)
         px0 = max(18, (w - pop_w) // 2)
         py0 = 56
         self._popover_rect = (px0, py0, px0 + pop_w, py0 + pop_h)
@@ -2188,7 +2273,9 @@ class UnifiedDashboard(ctk.CTk):
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "STYLE", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
-            y = self._draw_pop_chips(panel, pad, y, inner_w, ["Rim", "Edges", "Corners", "Sides"], amb.get("glow_style", "Rim"), "glow_style", px0, py0, f_chip) + 8
+            s_clean = ((colors_list[0] if colors_list else "") or "#FF4696").lstrip("#")
+            glow_rgb = tuple(int(s_clean[k:k + 2], 16) for k in (0, 2, 4)) if len(s_clean) == 6 else (255, 70, 150)
+            y = self._draw_glow_style_cards(panel, pad, y, inner_w, amb.get("glow_style", "Rim"), glow_rgb, px0, py0, f_chip) + 12
 
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "THICKNESS  &  GRADIENT", font=f_sec, fill=(192, 132, 252, 220))

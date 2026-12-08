@@ -947,8 +947,8 @@ class AlbumBackdropEngine:
                 scene = ImageChops.screen(scene, self._tmp_a)
             if self.film_grain_enabled and self._grain_tex is not None:
                 scene = ImageChops.screen(scene, self._grain_tex)
-            if style == "Lyrics Cutout":
-                scene = ImageChops.multiply(scene, Image.new("RGB", (self.SRC_W, self.SRC_H), (190, 190, 190)))
+            # Lyrics Cutout keeps the cover at full strength: the lyrics overlay lays a black sheet
+            # over it and the lyric letters are punched through, so they show the cover itself.
             return ImageChops.multiply(scene, self._vig_mul) if self.frost_vignette_enabled else scene
 
         if self._blob_1 is None or self._blob_2 is None:
