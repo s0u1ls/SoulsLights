@@ -53,6 +53,7 @@ DEFAULT_CONFIG = {
         "click_through": True,
         "fade_when_paused": False,
         "fade_delay_sec": 8,
+        "overlay_opacity": 1.0,               # 0.2 to 1.0, set via Ctrl+Shift+Up/Down
         "pos_x": None,
         "pos_y": None,
         "script_mode": "Auto",                # Auto, Native, Romanized

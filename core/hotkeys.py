@@ -3,6 +3,32 @@ import sys
 import threading
 
 
+# Global shortcut table: (hotkey id, callback attribute, Windows VK, macOS Carbon keycode, AppKit char).
+# Every combo is Ctrl+Shift+<key>.
+HOTKEY_TABLE = (
+    (101, "on_toggle_edge", 0x4C, 37, "l"),           # L  edge light
+    (102, "on_toggle_lyrics", 0x56, 9, "v"),          # V  lyrics overlay on/off
+    (103, "on_show_window", 0x55, 32, "u"),           # U  show dashboard
+    (104, "on_toggle_backdrop", 0x42, 11, "b"),       # B  backdrop mode
+    (105, "on_toggle_click_through", 0x4B, 40, "k"),  # K  click-through
+    (106, "on_cycle_style", 0x59, 16, "y"),           # Y  next lyric style
+    (107, "on_opacity_up", 0xDD, 30, "]"),            # ]  lyrics opacity +10%
+    (108, "on_opacity_down", 0xDB, 33, "["),          # [  lyrics opacity -10%
+)
+
+# Human-readable list (tray "Keyboard Shortcuts" submenu, docs).
+SHORTCUT_HELP = (
+    ("Ctrl+Shift+V", "Toggle lyrics overlay"),
+    ("Ctrl+Shift+K", "Toggle click-through"),
+    ("Ctrl+Shift+Y", "Next lyric style"),
+    ("Ctrl+Shift+]", "Lyrics opacity +10%"),
+    ("Ctrl+Shift+[", "Lyrics opacity -10%"),
+    ("Ctrl+Shift+L", "Toggle edge light"),
+    ("Ctrl+Shift+B", "Cycle backdrop mode"),
+    ("Ctrl+Shift+U", "Show dashboard"),
+)
+
+
 class GlobalHotkeys:
     def __new__(cls, *args, **kwargs):
         if sys.platform == "darwin":
@@ -12,10 +38,42 @@ class GlobalHotkeys:
         return _NoopGlobalHotkeys(*args, **kwargs)
 
 
-class _NoopGlobalHotkeys:
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None):
-        pass
+class _HotkeyCallbacks:
+    def __init__(
+        self,
+        on_toggle_edge=None,
+        on_toggle_lyrics=None,
+        on_show_window=None,
+        on_toggle_backdrop=None,
+        on_toggle_click_through=None,
+        on_cycle_style=None,
+        on_opacity_up=None,
+        on_opacity_down=None,
+        **legacy,
+    ):
+        self.on_toggle_edge = on_toggle_edge
+        self.on_toggle_lyrics = on_toggle_lyrics
+        self.on_show_window = on_show_window
+        self.on_toggle_backdrop = on_toggle_backdrop
+        # `on_toggle_lock` is the older name for the click-through toggle.
+        self.on_toggle_click_through = on_toggle_click_through or legacy.get("on_toggle_lock")
+        self.on_cycle_style = on_cycle_style
+        self.on_opacity_up = on_opacity_up
+        self.on_opacity_down = on_opacity_down
 
+    def _fire_id(self, hk_id: int):
+        for hid, attr, _vk, _mk, _ch in HOTKEY_TABLE:
+            if hid == hk_id:
+                cb = getattr(self, attr, None)
+                if cb:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+                return
+
+
+class _NoopGlobalHotkeys(_HotkeyCallbacks):
     def start(self):
         pass
 
@@ -23,12 +81,9 @@ class _NoopGlobalHotkeys:
         pass
 
 
-class _WinGlobalHotkeys:
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None):
-        self.on_toggle_edge = on_toggle_edge
-        self.on_toggle_lyrics = on_toggle_lyrics
-        self.on_show_window = on_show_window
-        self.on_toggle_backdrop = on_toggle_backdrop
+class _WinGlobalHotkeys(_HotkeyCallbacks):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.running = False
         self.thread = None
         self.thread_id = None
@@ -68,15 +123,15 @@ class _WinGlobalHotkeys:
         user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
 
         MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0002, 0x0004, 0x4000
-        HOTKEY_ID_EDGE, HOTKEY_ID_LYRICS, HOTKEY_ID_STAGE, HOTKEY_ID_BACKDROP = 101, 102, 103, 104
-        VK_L, VK_V, VK_U, VK_B = 0x4C, 0x56, 0x55, 0x42
         WM_HOTKEY = 0x0312
 
         self.thread_id = kernel32.GetCurrentThreadId()
-        user32.RegisterHotKey(None, HOTKEY_ID_EDGE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_L)
-        user32.RegisterHotKey(None, HOTKEY_ID_LYRICS, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_V)
-        user32.RegisterHotKey(None, HOTKEY_ID_STAGE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_U)
-        user32.RegisterHotKey(None, HOTKEY_ID_BACKDROP, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_B)
+        registered = []
+        for hid, _attr, vk, _mk, _ch in HOTKEY_TABLE:
+            # A combo already owned by another app fails here; the dashboard's
+            # window bindings still cover it while the dashboard has focus.
+            if user32.RegisterHotKey(None, hid, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, vk):
+                registered.append(hid)
 
         msg = wintypes.MSG()
         while self.running:
@@ -84,33 +139,20 @@ class _WinGlobalHotkeys:
             if b_ret <= 0:
                 break
             if msg.message == WM_HOTKEY:
-                hk_id = msg.wParam
-                if hk_id == HOTKEY_ID_EDGE and self.on_toggle_edge:
-                    self.on_toggle_edge()
-                elif hk_id == HOTKEY_ID_LYRICS and self.on_toggle_lyrics:
-                    self.on_toggle_lyrics()
-                elif hk_id == HOTKEY_ID_STAGE and self.on_show_window:
-                    self.on_show_window()
-                elif hk_id == HOTKEY_ID_BACKDROP and self.on_toggle_backdrop:
-                    self.on_toggle_backdrop()
+                self._fire_id(int(msg.wParam))
 
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
-        user32.UnregisterHotKey(None, HOTKEY_ID_EDGE)
-        user32.UnregisterHotKey(None, HOTKEY_ID_LYRICS)
-        user32.UnregisterHotKey(None, HOTKEY_ID_STAGE)
-        user32.UnregisterHotKey(None, HOTKEY_ID_BACKDROP)
+        for hid in registered:
+            user32.UnregisterHotKey(None, hid)
 
 
-class _MacGlobalHotkeys:
-    """macOS Carbon HIToolbox + AppKit hotkey listener for Ctrl+Shift+L/V/U/B."""
+class _MacGlobalHotkeys(_HotkeyCallbacks):
+    """macOS Carbon HIToolbox + AppKit hotkey listener for the Ctrl+Shift combos in HOTKEY_TABLE."""
 
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None):
-        self.on_toggle_edge = on_toggle_edge
-        self.on_toggle_lyrics = on_toggle_lyrics
-        self.on_show_window = on_show_window
-        self.on_toggle_backdrop = on_toggle_backdrop
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self._running = False
         self._hotkey_refs = []
         self._handler_ref = None
@@ -126,16 +168,6 @@ class _MacGlobalHotkeys:
             run_on_main(self._install_on_main, wait=False)
         except Exception:
             pass
-
-    def _fire_id(self, hk_id: int):
-        if hk_id == 101 and self.on_toggle_edge:
-            self.on_toggle_edge()
-        elif hk_id == 102 and self.on_toggle_lyrics:
-            self.on_toggle_lyrics()
-        elif hk_id == 103 and self.on_show_window:
-            self.on_show_window()
-        elif hk_id == 104 and self.on_toggle_backdrop:
-            self.on_toggle_backdrop()
 
     def _install_on_main(self):
         if not self._running:
@@ -192,11 +224,10 @@ class _MacGlobalHotkeys:
             if carbon.InstallEventHandler(target, self._handler_cb, 1, ctypes.byref(spec), None, ctypes.byref(handler_out)) == 0:
                 self._handler_ref = (carbon, handler_out)
                 mods = 0x1000 | 0x0200  # controlKey | shiftKey
-                # Carbon virtual keycodes: L=37, V=9, U=32, B=11
-                for hid, vk in ((101, 37), (102, 9), (103, 32), (104, 11)):
+                for hid, _attr, _vk, mac_key, _ch in HOTKEY_TABLE:
                     href = ctypes.c_void_p()
                     hk_id = EventHotKeyID(0x534C484B, hid)  # 'SLHK'
-                    if carbon.RegisterEventHotKey(vk, mods, hk_id, target, 0, ctypes.byref(href)) == 0 and href.value:
+                    if carbon.RegisterEventHotKey(mac_key, mods, hk_id, target, 0, ctypes.byref(href)) == 0 and href.value:
                         self._hotkey_refs.append((carbon, href))
                 carbon_ok = len(self._hotkey_refs) > 0
         except Exception:
@@ -207,15 +238,21 @@ class _MacGlobalHotkeys:
                 import AppKit
                 mask = AppKit.NSEventMaskKeyDown
                 ctrl_shift = AppKit.NSEventModifierFlagControl | AppKit.NSEventModifierFlagShift
+                char_map = {}
+                for hid, _attr, _vk, _mk, ch in HOTKEY_TABLE:
+                    char_map[ch] = hid
+                # Shift turns [ and ] into { and } on US layouts.
+                char_map.setdefault("{", 108)
+                char_map.setdefault("}", 107)
 
                 def _local_handler(event):
                     try:
                         flags = event.modifierFlags()
                         if (flags & ctrl_shift) == ctrl_shift:
                             ch = str(event.charactersIgnoringModifiers() or "").lower()
-                            mp = {"l": 101, "v": 102, "u": 103, "b": 104}
-                            if ch in mp:
-                                self._fire_id(mp[ch])
+                            if ch in char_map:
+                                self._fire_id(char_map[ch])
+                                return None  # swallow so Tk window bindings don't fire twice
                     except Exception:
                         pass
                     return event

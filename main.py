@@ -401,22 +401,25 @@ def main():
             dashboard.enqueue_ui(dashboard._cycle_backdrop_mode)
 
         def on_tray_cycle_style():
-            dashboard.enqueue_ui(dashboard._cycle_lyric_style)
+            dashboard.enqueue_ui(dashboard._shortcut_cycle_style, 1)
+
+        def on_tray_cycle_backdrop_style():
+            dashboard.enqueue_ui(dashboard._shortcut_cycle_backdrop_style)
+
+        def on_opacity_up():
+            dashboard.enqueue_ui(dashboard._shortcut_adjust_opacity, 0.1)
+
+        def on_opacity_down():
+            dashboard.enqueue_ui(dashboard._shortcut_adjust_opacity, -0.1)
 
         def on_tray_toggle_mini_opacity():
             dashboard.enqueue_ui(dashboard._toggle_mini_opacity)
 
         def on_tray_toggle_lyrics():
-            def _do():
-                dashboard.verci_switch_var.set(not dashboard.verci_switch_var.get())
-                dashboard._on_verci_toggle()
-            dashboard.enqueue_ui(_do)
+            dashboard.enqueue_ui(dashboard._shortcut_toggle_overlay)
 
         def on_tray_lock_lyrics():
-            def _do():
-                dashboard.click_through_var.set(not dashboard.click_through_var.get())
-                dashboard._on_click_through_toggle()
-            dashboard.enqueue_ui(_do)
+            dashboard.enqueue_ui(dashboard._shortcut_toggle_click_through)
 
         def on_tray_preset(key):
             dashboard.enqueue_ui(dashboard._apply_preset_key, key)
@@ -438,6 +441,9 @@ def main():
             on_exit_all=on_tray_exit,
             on_toggle_backdrop=on_tray_toggle_backdrop,
             on_cycle_style=on_tray_cycle_style,
+            on_cycle_backdrop_style=on_tray_cycle_backdrop_style,
+            on_opacity_up=on_opacity_up,
+            on_opacity_down=on_opacity_down,
             on_toggle_mini_opacity=on_tray_toggle_mini_opacity,
         )
         tray_mgr.start()
@@ -447,9 +453,10 @@ def main():
             on_toggle_lyrics=on_tray_toggle_lyrics,
             on_show_window=on_tray_show,
             on_toggle_backdrop=on_tray_toggle_backdrop,
+            on_toggle_click_through=on_tray_lock_lyrics,
             on_cycle_style=on_tray_cycle_style,
-            on_toggle_mini_opacity=on_tray_toggle_mini_opacity,
-            on_toggle_lock=on_tray_lock_lyrics,
+            on_opacity_up=on_opacity_up,
+            on_opacity_down=on_opacity_down,
         )
         hotkeys.start()
 
