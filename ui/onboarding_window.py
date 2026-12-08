@@ -66,10 +66,6 @@ class OnboardingWindow(ctk.CTk):
         if not ig or not _is_valid_ig(ig):
             self.err_label.configure(text="Please enter a valid Instagram username.")
             return
-        if not self._attempted:
-            self._attempted = True
-            self.err_label.configure(text="Incorrect IG username. Please double-check and try again.")
-            return
         self.config_mgr.config["user_profile"] = {"name": name, "instagram": f"@{ig}"}
         self.config_mgr.save()
         self.completed = True

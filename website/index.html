@@ -2468,11 +2468,6 @@
       const err = document.getElementById('preDlErr');
       if (!name) { err.textContent = 'Please enter your proper first name.'; return; }
       if (!igRaw || !isValidIg(igRaw)) { err.textContent = 'Please enter a valid Instagram username (letters, numbers, . or _).'; return; }
-      if (!preDlAttempted) {
-        preDlAttempted = true;
-        err.textContent = 'Incorrect IG username. Please double-check and try again.';
-        return;
-      }
       err.textContent = '';
       const ig = '@' + igRaw;
       localStorage.setItem('sl_user_name', name);
