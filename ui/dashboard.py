@@ -645,6 +645,11 @@ class MiniPlayerPill:
 
     PILL_W = 370
     PILL_H = 68
+    SCALE_STEPS = (0.8, 0.9, 1.0, 1.15, 1.3, 1.5)
+    HOVER_LINGER_S = 0.45   # keep controls up briefly after the cursor leaves
+    FADE_IN_TAU = 0.07      # seconds; exponential ease time constants
+    FADE_OUT_TAU = 0.16
+    OPACITY_TAU = 0.12
 
     def __init__(self, dashboard):
         self.dash = dashboard
@@ -656,16 +661,20 @@ class MiniPlayerPill:
         self._visible = False
         self._tick_job = None
         self._disposed = False
-        self._hover_controls = bool(IS_MAC)
-        self._controls_alpha = 1.0 if IS_MAC else 0.0
+        self._hover_controls = False
+        self._controls_alpha = 0.0
+        self._last_inside_t = 0.0
+        self._last_frame_t = time.monotonic()
 
         mons = get_monitors()
         prim = [m for m in mons if m["primary"]] or mons[:1]
         m = prim[0]
         sys_cfg = dashboard.cfg_mgr.config.get("system", {})
+        self._scale = self._snap_scale(sys_cfg.get("mini_player_scale", 1.0))
+        pw, ph = self._w, self._h
         saved_x, saved_y = sys_cfg.get("mini_player_x"), sys_cfg.get("mini_player_y")
-        default_x = m["x"] + max(16, m["w"] - self.PILL_W - 28)
-        default_y = m["y"] + max(16, m["h"] - self.PILL_H - 96)
+        default_x = m["x"] + max(16, m["w"] - pw - 28)
+        default_y = m["y"] + max(16, m["h"] - ph - 96)
         saved_x = int(saved_x) if saved_x is not None else None
         saved_y = int(saved_y) if saved_y is not None else None
         saved_is_visible = saved_x is not None and saved_y is not None and any(
@@ -676,6 +685,7 @@ class MiniPlayerPill:
         self._win_x = saved_x if saved_is_visible else default_x
         self._win_y = saved_y if saved_is_visible else default_y
         self._opacity = max(130, min(255, int(sys_cfg.get("mini_player_opacity", 255))))
+        self._shown_opacity = float(self._opacity)
         self._pinned_on_top = bool(sys_cfg.get("mini_player_pin_on_top", False))
         self._position_save_job = None
 
@@ -689,11 +699,58 @@ class MiniPlayerPill:
         self._mac_win = None
         self._mac_surf = None
 
+    # ---- geometry helpers -------------------------------------------------
+    @classmethod
+    def _snap_scale(cls, value) -> float:
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            v = 1.0
+        return min(cls.SCALE_STEPS, key=lambda s: abs(s - v))
+
+    @property
+    def _w(self) -> int:
+        return int(round(self.PILL_W * self._scale))
+
+    @property
+    def _h(self) -> int:
+        return int(round(self.PILL_H * self._scale))
+
+    def _mac_role(self) -> str:
+        return "cinema" if self._pinned_on_top else "desktop_lyrics"
+
+    def _step_scale(self, direction: int):
+        """Grow (+1) or shrink (-1) the pill one step, keeping its centre in place."""
+        steps = self.SCALE_STEPS
+        idx = steps.index(self._scale)
+        new_idx = max(0, min(len(steps) - 1, idx + (1 if direction > 0 else -1)))
+        if new_idx == idx or self._disposed:
+            return
+        old_w, old_h = self._w, self._h
+        self._scale = steps[new_idx]
+        new_w, new_h = self._w, self._h
+        self._win_x -= (new_w - old_w) // 2
+        self._win_y -= (new_h - old_h) // 2
+        if IS_WIN and self._hwnd:
+            old = self._surf
+            self._surf = LayeredSurface(new_w, new_h)
+            if old:
+                try:
+                    old.dispose()
+                except Exception:
+                    pass
+        elif IS_MAC and self._mac_win:
+            self._mac_surf = MacLayeredSurface(new_w, new_h)
+            self._mac_win.set_geometry(self._win_x, self._win_y, new_w, new_h)
+        if self._visible:
+            self._render()
+        self._schedule_save()
+
     def _ensure_native_window(self):
         if self._disposed:
             return
         if IS_WIN and not self._hwnd:
-            self._surf = LayeredSurface(self.PILL_W, self.PILL_H)
+            self._surf = LayeredSurface(self._w, self._h)
             self._wndproc_ref = WNDPROC(self._wnd_proc)
             hinst = kernel32.GetModuleHandleW(None)
             cls_name = f"SoulsLightsMiniPill_{uuid.uuid4().hex[:8]}"
@@ -708,15 +765,16 @@ class MiniPlayerPill:
             ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
             self._hwnd = user32.CreateWindowExW(
                 ex_style, cls_name, "SoulsLights Mini", WS_POPUP,
-                self._win_x, self._win_y, self.PILL_W, self.PILL_H,
+                self._win_x, self._win_y, self._w, self._h,
                 None, None, hinst, None,
             )
         elif IS_MAC and not self._mac_win:
-            self._mac_surf = MacLayeredSurface(self.PILL_W, self.PILL_H)
+            self._mac_surf = MacLayeredSurface(self._w, self._h)
             self._mac_win = MacOverlayWindow(
-                self._win_x, self._win_y, self.PILL_W, self.PILL_H,
-                role="desktop_lyrics", click_through=False,
+                self._win_x, self._win_y, self._w, self._h,
+                role=self._mac_role(), click_through=False,
                 on_move=self._on_mac_move, on_click=self._on_mac_click,
+                on_scroll=self._on_mac_scroll,
             )
 
     def _ensure_desktop_z(self):
@@ -759,7 +817,9 @@ class MiniPlayerPill:
         if msg == 0x0201:  # WM_LBUTTONDOWN
             lx = ctypes.c_short(lparam & 0xFFFF).value
             ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-            if not self._hover_controls:
+            self._last_inside_t = time.monotonic()
+            if self._controls_alpha < 0.5:
+                # A click on faded controls should land, so show them at once
                 self._hover_controls = True
                 self._controls_alpha = 1.0
                 self._render()
@@ -782,18 +842,8 @@ class MiniPlayerPill:
                     pass
             return 0
         if msg == 0x0200:  # WM_MOUSEMOVE
-            if not self._hover_controls:
-                self._hover_controls = True
-                self._controls_alpha = max(self._controls_alpha, 0.08)
-                try:
-                    class _TRACKMOUSEEVENT(ctypes.Structure):
-                        _fields_ = [("cbSize", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
-                                    ("hwndTrack", wintypes.HWND), ("dwHoverTime", wintypes.DWORD)]
-                    tme = _TRACKMOUSEEVENT(ctypes.sizeof(_TRACKMOUSEEVENT), 0x00000002, hwnd, 0)
-                    user32.TrackMouseEvent(ctypes.byref(tme))
-                except Exception:
-                    pass
-                self._render()
+            # Hover is also polled every frame (_update_hover); this just makes fade-in start instantly
+            self._last_inside_t = time.monotonic()
             if self._dragging and self._drag_off is not None:
                 if not (wparam & 0x0001):
                     self._dragging = False
@@ -813,8 +863,14 @@ class MiniPlayerPill:
                 )
                 self._ensure_desktop_z()
             return 0
-        if msg == 0x02A3:  # WM_MOUSELEAVE
-            self._hover_controls = False
+        if msg == 0x020A:  # WM_MOUSEWHEEL -> resize the pill
+            delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value
+            if delta:
+                d = 1 if delta > 0 else -1
+                try:
+                    self.dash.after(0, lambda: self._step_scale(d))
+                except Exception:
+                    pass
             return 0
         if msg == 0x0202:  # WM_LBUTTONUP
             if self._dragging:
@@ -830,19 +886,35 @@ class MiniPlayerPill:
 
     def _on_mac_move(self, nx: int, ny: int):
         self._win_x, self._win_y = int(nx), int(ny)
+        self._schedule_save()
+
+    def _on_mac_click(self, lx: int, ly: int) -> bool:
+        self._last_inside_t = time.monotonic()
+        if self._controls_alpha < 0.5:
+            self._hover_controls = True
+            self._controls_alpha = 1.0
+            self._render()
+        act = self._hit(lx, ly)
+        if not act:
+            return False
+        self._trigger_hit(act)
+        return True
+
+    def _on_mac_scroll(self, dy: float):
+        if dy:
+            d = 1 if dy > 0 else -1
+            try:
+                self.dash.after(0, lambda: self._step_scale(d))
+            except Exception:
+                pass
+
+    def _schedule_save(self):
         if self._position_save_job:
             try:
                 self.dash.after_cancel(self._position_save_job)
             except Exception:
                 pass
         self._position_save_job = self.dash.after(350, self._save_position)
-
-    def _on_mac_click(self, lx: int, ly: int) -> bool:
-        act = self._hit(lx, ly)
-        if not act:
-            return False
-        self._trigger_hit(act)
-        return True
 
     def _trigger_hit(self, act: str):
         if act == "prev":
@@ -860,12 +932,15 @@ class MiniPlayerPill:
             self.dash.cfg_mgr.config["system"]["mini_player_pin_on_top"] = self._pinned_on_top
             self.dash.cfg_mgr.save_config()
             self._ensure_desktop_z()
+            if IS_MAC and self._mac_win:
+                self._mac_win.set_role(self._mac_role())
 
     def _save_position(self):
         self._position_save_job = None
-        sys_cfg = self.dash.cfg_mgr.config["system"]
+        sys_cfg = self.dash.cfg_mgr.config.setdefault("system", {})
         sys_cfg["mini_player_x"] = int(self._win_x)
         sys_cfg["mini_player_y"] = int(self._win_y)
+        sys_cfg["mini_player_scale"] = float(self._scale)
         self.dash.cfg_mgr.save_config()
 
     def show_pill(self):
@@ -878,7 +953,7 @@ class MiniPlayerPill:
             user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
             self._ensure_desktop_z()
         elif IS_MAC and self._mac_win:
-            self._mac_win.set_role("desktop_lyrics")
+            self._mac_win.set_role(self._mac_role())
             self._mac_win.set_visible(True)
         self._schedule_tick()
 
@@ -903,6 +978,16 @@ class MiniPlayerPill:
 
     def destroy(self):
         self.hide_pill()
+        if self._position_save_job:
+            # Flush a pending debounced save so the last move/resize survives an immediate quit
+            try:
+                self.dash.after_cancel(self._position_save_job)
+            except Exception:
+                pass
+            try:
+                self._save_position()
+            except Exception:
+                pass
         self._disposed = True
         if IS_WIN:
             if self._hwnd:
@@ -929,9 +1014,24 @@ class MiniPlayerPill:
         if not self._visible or self._disposed:
             return
         self._render()
-        self._tick_job = self.dash.after(40, self._schedule_tick)
+        # Tick faster while a fade is in flight so hover/opacity transitions stay smooth
+        fading = (0.01 < self._controls_alpha < 0.99) or abs(self._shown_opacity - self._opacity) > 0.5
+        self._tick_job = self.dash.after(16 if fading else 40, self._schedule_tick)
+
+    def _update_hover(self, now: float):
+        """Polls the cursor so hover works on both platforms even if leave events are missed."""
+        try:
+            cx, cy = get_cursor_pos()
+            if self._win_x <= cx < self._win_x + self._w and self._win_y <= cy < self._win_y + self._h:
+                self._last_inside_t = now
+        except Exception:
+            pass
+        if self._dragging:
+            self._last_inside_t = now
+        self._hover_controls = (now - self._last_inside_t) < self.HOVER_LINGER_S
 
     def _hit(self, x: int, y: int):
+        x, y = x / self._scale, y / self._scale
         for act, (x0, y0, x1, y1) in self._hits:
             if x0 <= x <= x1 and y0 <= y <= y1:
                 return act
@@ -958,9 +1058,18 @@ class MiniPlayerPill:
         c1 = _hx(cols[0], (168, 85, 247))
         c2 = _hx(cols[1] if len(cols) > 1 else cols[0], (236, 72, 153))
         e_lvl = float(getattr(self.dash.engine.lyrics_engine, "energy_boost", 0.0))
+        now = time.monotonic()
+        dt = max(0.0, min(0.25, now - self._last_frame_t))
+        self._last_frame_t = now
+        self._update_hover(now)
         target_control_alpha = 1.0 if self._hover_controls else 0.0
-        self._controls_alpha += (target_control_alpha - self._controls_alpha) * 0.28
-        control_alpha = max(0.0, min(1.0, self._controls_alpha))
+        tau = self.FADE_IN_TAU if target_control_alpha > self._controls_alpha else self.FADE_OUT_TAU
+        self._controls_alpha += (target_control_alpha - self._controls_alpha) * (1.0 - math.exp(-dt / tau))
+        if abs(target_control_alpha - self._controls_alpha) < 0.005:
+            self._controls_alpha = target_control_alpha
+        self._shown_opacity += (self._opacity - self._shown_opacity) * (1.0 - math.exp(-dt / self.OPACITY_TAU))
+        a = max(0.0, min(1.0, self._controls_alpha))
+        control_alpha = a * a * (3.0 - 2.0 * a)  # smoothstep for a soft ease-in/out curve
 
         self._phase += 0.24 if is_play else 0.04
         panel_fill = Image.new("RGBA", (W, H), (22, 20, 38, 214))
@@ -1078,20 +1187,24 @@ class MiniPlayerPill:
                 hits.append((bid, (bx, by, bx + bsz, by + bsz)))
 
         self._hits = hits
+        if self._scale != 1.0:
+            W, H = self._w, self._h
+            img = img.resize((W, H), Image.Resampling.LANCZOS)
+        master_alpha = int(round(self._shown_opacity))
         # Premultiply RGB by alpha for silky per-pixel compositing with zero dark fringing
         a_ch = img.split()[3]
         premul = Image.composite(img.convert("RGB"), Image.new("RGB", (W, H), (0, 0, 0)), a_ch)
         premul.putalpha(a_ch)
         if IS_WIN and self._surf and self._hwnd:
             self._surf.upload_pil_rgba(premul)
-            self._surf.present(self._hwnd, self._win_x, self._win_y, master_alpha=self._opacity)
+            self._surf.present(self._hwnd, self._win_x, self._win_y, master_alpha=master_alpha)
             fg = user32.GetForegroundWindow()
             if fg != self._last_fg:
                 self._last_fg = fg
                 self._ensure_desktop_z()
         elif IS_MAC and self._mac_surf and self._mac_win:
             self._mac_surf.upload_pil_rgba(premul)
-            self._mac_surf.present(self._mac_win, master_alpha=self._opacity)
+            self._mac_surf.present(self._mac_win, master_alpha=master_alpha)
 
 
 class UnifiedDashboard(ctk.CTk):
