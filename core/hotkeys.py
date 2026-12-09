@@ -13,7 +13,7 @@ class GlobalHotkeys:
 
 
 class _NoopGlobalHotkeys:
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None):
+    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None, **_extra):
         pass
 
     def start(self):
@@ -24,7 +24,7 @@ class _NoopGlobalHotkeys:
 
 
 class _WinGlobalHotkeys:
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None):
+    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None, **_extra):
         self.on_toggle_edge = on_toggle_edge
         self.on_toggle_lyrics = on_toggle_lyrics
         self.on_show_window = on_show_window
@@ -121,7 +121,7 @@ class _WinGlobalHotkeys:
 class _MacGlobalHotkeys:
     """macOS Carbon HIToolbox + AppKit hotkey listener for Ctrl+Shift+L/V/U/B."""
 
-    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None):
+    def __init__(self, on_toggle_edge=None, on_toggle_lyrics=None, on_show_window=None, on_toggle_backdrop=None, on_cycle_style=None, on_toggle_mini_opacity=None, on_toggle_lock=None, **_extra):
         self.on_toggle_edge = on_toggle_edge
         self.on_toggle_lyrics = on_toggle_lyrics
         self.on_show_window = on_show_window

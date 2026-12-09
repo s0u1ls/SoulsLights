@@ -2949,8 +2949,16 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.save_config()
         self.engine.lyrics_engine.set_click_through(val)
         self._show_status_toast(f"Click-through {'enabled' if val else 'disabled'}")
+        self._show_lock_mode_toast(val)
         self._render_hero_stage()
         self._render_sticky_header()
+
+    def _show_lock_mode_toast(self, locked: bool):
+        try:
+            from ui.mode_toast import show_mode_toast
+            show_mode_toast(self, locked)
+        except Exception:
+            pass
 
     def _toggle_pin(self):
         self._pinned_top = not self._pinned_top
@@ -2987,6 +2995,7 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.save_config()
         self.engine.lyrics_engine.set_click_through(val)
         self._show_status_toast(f"Click-through {'enabled' if val else 'disabled'}")
+        self._show_lock_mode_toast(val)
         self._render_hero_stage()
         self._render_sticky_header()
 
