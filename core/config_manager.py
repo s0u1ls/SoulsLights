@@ -159,6 +159,22 @@ PRESETS = {
 }
 
 
+FAVORITE_SLOTS = 3
+
+# Settings that belong to this machine or this session rather than to a "look": a saved
+# favourite never stores them, and loading one never overwrites them.
+LOOK_EXCLUDED_KEYS = {
+    "ambient": {"target_displays", "show_over_fullscreen"},
+    "lyrics": {"pos_x", "pos_y", "primary_display", "sync_offset_ms", "click_through",
+               "player_preference", "script_mode"},
+}
+
+
+def _look_section(section: str, values: dict) -> dict:
+    skip = LOOK_EXCLUDED_KEYS.get(section, set())
+    return {k: json.loads(json.dumps(v)) for k, v in (values or {}).items() if k not in skip}
+
+
 class ConfigManager:
     """Standalone configuration store for SoulsLights (Windows & macOS)."""
 
@@ -205,6 +221,12 @@ class ConfigManager:
                     amb["animation_mode"] = "Water Drop"
             except Exception as e:
                 print(f"[ConfigManager] Error reading config: {e}")
+        favs = config["system"].get("quick_favorites")
+        if not isinstance(favs, list):
+            favs = []
+        favs = [f if isinstance(f, dict) else None for f in favs[:FAVORITE_SLOTS]]
+        favs += [None] * (FAVORITE_SLOTS - len(favs))
+        config["system"]["quick_favorites"] = favs
         return config
 
     def _deep_update(self, base, update):
@@ -234,6 +256,84 @@ class ConfigManager:
         if "lyrics" in p:
             self.config["lyrics"].update(p["lyrics"])
         self.save_config()
+
+    # ---- Quick favourites: user-saved "looks" (style + effects) in a few one-click slots ----
+    def get_favorites(self) -> list:
+        """Returns the favourite slots (always FAVORITE_SLOTS long; an empty slot is None)."""
+        favs = self.config["system"].get("quick_favorites")
+        if not isinstance(favs, list):
+            favs = []
+        favs = [f if isinstance(f, dict) else None for f in favs[:FAVORITE_SLOTS]]
+        favs += [None] * (FAVORITE_SLOTS - len(favs))
+        self.config["system"]["quick_favorites"] = favs
+        return favs
+
+    def snapshot_look(self) -> dict:
+        """The current style and effects, without per-machine settings such as position or display."""
+        return {
+            "ambient": _look_section("ambient", self.config["ambient"]),
+            "lyrics": _look_section("lyrics", self.config["lyrics"]),
+            "ambient_enabled": bool(self.config.get("ambient_enabled", True)),
+            "lyrics_enabled": bool(self.config.get("lyrics_enabled", True)),
+        }
+
+    def default_favorite_name(self) -> str:
+        style = self.config["lyrics"].get("style", "Look")
+        if self.config.get("lyrics_enabled", True):
+            return str(style)
+        return str(self.config["ambient"].get("animation_mode", "Glow"))
+
+    def save_favorite(self, slot: int, name: str = None) -> bool:
+        favs = self.get_favorites()
+        if not 0 <= slot < FAVORITE_SLOTS:
+            return False
+        fav = self.snapshot_look()
+        fav["name"] = (name or "").strip()[:32] or self.default_favorite_name()
+        favs[slot] = fav
+        self.save_config()
+        return True
+
+    def clear_favorite(self, slot: int) -> bool:
+        favs = self.get_favorites()
+        if not 0 <= slot < FAVORITE_SLOTS or favs[slot] is None:
+            return False
+        favs[slot] = None
+        self.save_config()
+        return True
+
+    def first_empty_favorite(self):
+        for i, fav in enumerate(self.get_favorites()):
+            if fav is None:
+                return i
+        return None
+
+    def matching_favorite(self):
+        """Index of the favourite that matches the current look exactly, or None."""
+        cur = self.snapshot_look()
+        for i, fav in enumerate(self.get_favorites()):
+            if fav is None:
+                continue
+            if all(fav.get(k) == cur[k] for k in ("ambient_enabled", "lyrics_enabled")) and all(
+                _look_section(sec, fav.get(sec)) == {k: v for k, v in cur[sec].items() if k in (fav.get(sec) or {})}
+                for sec in ("ambient", "lyrics")
+            ):
+                return i
+        return None
+
+    def apply_favorite(self, slot: int) -> bool:
+        """Merges a saved look into the live config (per-machine settings are kept) and saves."""
+        favs = self.get_favorites()
+        if not 0 <= slot < FAVORITE_SLOTS or favs[slot] is None:
+            return False
+        fav = favs[slot]
+        for sec in ("ambient", "lyrics"):
+            self._deep_update(self.config[sec], _look_section(sec, fav.get(sec)))
+        for key in ("ambient_enabled", "lyrics_enabled"):
+            if key in fav:
+                self.config[key] = bool(fav[key])
+        self.config["master_enabled"] = True
+        self.save_config()
+        return True
 
     def set_startup_registry(self, enable=True, exe_path=None):
         """Enables or disables automatic launch at login (Registry on Windows, LaunchAgent on macOS)."""
