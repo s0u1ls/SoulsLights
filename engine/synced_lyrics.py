@@ -2440,6 +2440,13 @@ class SyncedLyricsOverlay:
         last_loop_t = 0.0
         pause_since = None
         overlay_alpha = 255.0
+        # Scene crossfade: when the overlay switches between "no lyrics", "interlude",
+        # "lyrics" and "idle" scenes, the last presented frame is frozen and blended
+        # into the new scene instead of cutting (no flicker or blank frames).
+        last_scene_key = None
+        last_presented = None
+        xfade_from = None
+        xfade_t0 = 0.0
 
         try:
             while self.running:
@@ -2614,6 +2621,21 @@ class SyncedLyricsOverlay:
                 if self.on_energy_update:
                     self.on_energy_update(self.energy_boost)
 
+                in_interlude = self._in_instrumental_gap(lyrics_snap, idx, eff_pos)
+                album_art = info.get("thumbnail_img") if self.media_mon else None
+                scene_key = self._scene_key(status, title, artist, lyrics_snap, idx, in_interlude, l_status_snap, album_art)
+                if scene_key != last_scene_key:
+                    if last_scene_key is not None and last_presented is not None:
+                        xfade_from = self._snapshot_presented(last_presented)
+                        xfade_t0 = now_loop
+                    last_scene_key = scene_key
+                xfade_u = 1.0
+                if xfade_from is not None:
+                    xfade_u = (now_loop - xfade_t0) / self.SCENE_XFADE_SEC
+                    if xfade_u >= 1.0 or xfade_from.size != (self.OVERLAY_W, self.OVERLAY_H):
+                        xfade_from = None
+                        xfade_u = 1.0
+
                 anim_tick = int(round(anim_t * 60.0)) if is_playing else (int(anim_t * 4) if not ct else 0)
                 sig = (
                     style, idx, w_idx, g_idx, anim_tick, status, title,
@@ -2621,17 +2643,17 @@ class SyncedLyricsOverlay:
                     round(self.energy_boost, 2), self.duet_split, int(round(overlay_alpha)),
                     round(self._parallax_x, 2) if parallax_on else 0.0,
                     round(self._parallax_y, 2) if parallax_on else 0.0,
+                    round(xfade_u, 3) if xfade_from is not None else 1.0,
                 )
 
                 if sig != last_render_sig:
                     last_render_sig = sig
                     pres_target = self.hwnd if IS_WIN else self.mac_win
-                    in_interlude = self._in_instrumental_gap(lyrics_snap, idx, eff_pos)
                     slot_line = int(lyrics_snap[idx].get("vocal_slot", 0)) if (0 <= idx < len(lyrics_snap)) else 0
                     eff_acc = sec if (self.duet_split and slot_line == 1) else accent
                     eff_sec = accent if (self.duet_split and slot_line == 1) else sec
                     self._update_shimmer_palette(eff_acc, eff_sec, info.get("thumbnail_img") if self.media_mon else None)
-                    if (curr_is_fs and style == "Constellation" and lyrics_snap and idx >= 0 and flat_snap
+                    if (xfade_from is None and curr_is_fs and style == "Constellation" and lyrics_snap and idx >= 0 and flat_snap
                             and not in_interlude
                             and getattr(self.backdrop_engine, "backdrop_style", "") != "Lyrics Cutout"):
                         sub_img, drect = self._render_constellation_dirty(
@@ -2649,9 +2671,10 @@ class SyncedLyricsOverlay:
                         # frame is already transparent outside the current composition, so
                         # replace the DIB contents atomically for this style.
                         surf.upload_pil_rgba(sub_img)
+                        last_presented = (sub_img, 0, 0)
                         self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
-                    elif (not curr_is_fs) and ct and style in ("Fisheye", "Fisheye Visual") and lyrics_snap and idx >= 0 and flat_snap and not in_interlude:
+                    elif xfade_from is None and (not curr_is_fs) and ct and style in ("Fisheye", "Fisheye Visual") and lyrics_snap and idx >= 0 and flat_snap and not in_interlude:
                         w_u_f = 0.0
                         w_list = lyrics_snap[idx].get("words", [])
                         if w_list and 0 <= w_idx < len(w_list):
@@ -2669,6 +2692,7 @@ class SyncedLyricsOverlay:
                         )
                         drect = (ox, oy, ox + warped.width, oy + warped.height)
                         surf.upload_rect_rgba(warped, drect, prev_rect=self._prev_dirty_rect)
+                        last_presented = (warped, ox, oy)
                         self._prev_dirty_rect = drect
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
                     else:
@@ -2676,7 +2700,7 @@ class SyncedLyricsOverlay:
                             lyrics_snap, flat_snap, l_status_snap,
                             style, idx, w_idx, g_idx, eff_pos, anim_t,
                             status, title, artist, eff_acc, eff_sec, text_col, ct,
-                            album_art=(info.get("thumbnail_img") if self.media_mon else None)
+                            album_art=album_art
                         )
                         frame = self._apply_beat_chromatic(frame)
                         frame = self._apply_parallax(
@@ -2684,7 +2708,10 @@ class SyncedLyricsOverlay:
                             int(round(self._parallax_x * parallax_depth * 14)),
                             int(round(self._parallax_y * parallax_depth * 14)),
                         )
+                        if xfade_from is not None:
+                            frame = self._crossfade_frames(xfade_from, frame, xfade_u)
                         surf.upload_pil_rgba(frame)
+                        last_presented = (frame, 0, 0)
                         self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
 
@@ -3342,6 +3369,209 @@ class SyncedLyricsOverlay:
             pts.append((cx + math.cos(a) * rad, cy + math.sin(a) * rad))
         draw.polygon(pts, fill=fill)
 
+    # ---- Scene crossfade (no-lyrics <-> lyrics <-> interlude <-> idle) ----
+    SCENE_XFADE_SEC = 0.55
+
+    @staticmethod
+    def _lyrics_fetch_phase(l_status: str) -> str:
+        """Collapses the free-form lyrics status into the phases the fallback card draws."""
+        s = (l_status or "").lower()
+        if s.startswith("searching") or s.startswith("refreshing"):
+            return "loading"
+        if s.startswith("synced"):
+            return "synced"
+        if s.startswith("idle"):
+            return "idle"
+        return "missing"
+
+    def _scene_key(self, status, title, artist, lyrics, idx, in_interlude, l_status, album_art):
+        if status == "Idle" or not title or title in _NO_MEDIA_TITLES:
+            return ("idle",)
+        if not lyrics:
+            return ("nolyrics", title, artist, self._lyrics_fetch_phase(l_status), album_art is not None)
+        if idx < 0 or in_interlude:
+            return ("gap", title, artist)
+        return ("lyrics", title, artist)
+
+    def _snapshot_presented(self, parts):
+        """Rebuilds the last presented frame as a full overlay-sized image (dirty-rect paths included)."""
+        src, ox, oy = parts
+        W, H = self.OVERLAY_W, self.OVERLAY_H
+        if src is None:
+            return None
+        if src.size == (W, H) and ox == 0 and oy == 0:
+            return src.copy()
+        canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        canvas.paste(src, (int(ox), int(oy)))
+        return canvas
+
+    @staticmethod
+    def _crossfade_frames(old, new, u):
+        """Premultiplied crossfade so transparent regions never darken or dip in coverage."""
+        if old is None or old.size != new.size:
+            return new
+        u = max(0.0, min(1.0, u))
+        k = u * u * (3.0 - 2.0 * u)
+        if k >= 0.999:
+            return new
+        mixed = Image.blend(old.convert("RGBa"), new.convert("RGBa"), k)
+        return mixed.convert("RGBA")
+
+    # ---- No-lyrics track card (album art + title/artist + ambient glow) ----
+    def _fallback_art_patch(self, album_art, size: int, accent, sec):
+        q_acc = tuple(c // 16 * 16 for c in accent)
+        q_sec = tuple(c // 16 * 16 for c in sec)
+        has_art = isinstance(album_art, Image.Image)
+        key = ("fb_art", id(album_art) if has_art else None, size, None if has_art else (q_acc, q_sec))
+        cache = self.__dict__.setdefault("_fallback_cache", {})
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        if has_art:
+            tile = ImageOps.fit(album_art.convert("RGB"), (size, size), method=Image.Resampling.LANCZOS).convert("RGBA")
+        else:
+            tile = Image.new("RGBA", (size, size), (0, 0, 0, 255))
+            td = ImageDraw.Draw(tile)
+            top = _lerp_color(q_acc, (18, 20, 30), 0.35)
+            bot = _lerp_color(q_sec, (10, 12, 20), 0.55)
+            for yi in range(size):
+                td.line([(0, yi), (size, yi)], fill=(*_lerp_color(top, bot, yi / max(1, size - 1)), 255))
+            # Minimal vinyl motif so a missing cover still reads as "music"
+            c = size / 2.0
+            for rr, a in ((0.36, 70), (0.27, 50), (0.18, 40)):
+                r = size * rr
+                td.ellipse([c - r, c - r, c + r, c + r], outline=(255, 255, 255, a), width=max(1, size // 90))
+            r = size * 0.07
+            td.ellipse([c - r, c - r, c + r, c + r], fill=(245, 246, 252, 210))
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, size - 1, size - 1], radius=max(4, int(size * 0.12)), fill=255)
+        tile.putalpha(mask)
+        if len(cache) > 12:
+            cache.clear()
+        cache[key] = tile
+        return tile
+
+    def _fallback_glow_patch(self, size: int, accent):
+        q_acc = tuple(c // 16 * 16 for c in accent)
+        key = ("fb_glow", size, q_acc)
+        cache = self.__dict__.setdefault("_fallback_cache", {})
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        pad = int(size * 0.45)
+        full = size + pad * 2
+        g = Image.new("RGBA", (full, full), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(g)
+        inset = int(size * 0.04)
+        gd.rounded_rectangle([pad + inset, pad + inset, pad + size - inset, pad + size - inset],
+                             radius=int(size * 0.2), fill=(*q_acc, 200))
+        # Dark contact shadow slightly below the cover
+        sh = Image.new("RGBA", (full, full), (0, 0, 0, 0))
+        ImageDraw.Draw(sh).rounded_rectangle([pad + inset, pad + int(size * 0.08), pad + size - inset, pad + size + int(size * 0.06)],
+                                             radius=int(size * 0.14), fill=(0, 0, 0, 150))
+        g = g.filter(ImageFilter.GaussianBlur(radius=max(4, int(size * 0.16))))
+        sh = sh.filter(ImageFilter.GaussianBlur(radius=max(3, int(size * 0.07))))
+        g.alpha_composite(sh)
+        if len(cache) > 12:
+            cache.clear()
+        cache[key] = g
+        return g
+
+    def _fit_text_font(self, draw, text, kind: str, size_px: int, max_w: int, min_px: int):
+        size_px = max(min_px, size_px)
+        font = self._safe_font(self._get_font(kind, size_px), text)
+        while self._measure_text(draw, text, font)[0] > max_w and size_px > min_px:
+            size_px = max(min_px, int(size_px * 0.9))
+            font = self._safe_font(self._get_font(kind, size_px), text)
+        if self._measure_text(draw, text, font)[0] > max_w:
+            cut = text
+            while len(cut) > 1 and self._measure_text(draw, cut + "…", font)[0] > max_w:
+                cut = cut[:-1]
+            text = cut.rstrip() + "…"
+        return text, font
+
+    def _render_fallback_track_card(self, img, d, title, artist, l_status, anim_t, accent, sec, text_col, album_art=None):
+        """No synced lyrics (missing or still loading): album cover, title and artist with an
+        audio-reactive ambient glow. Layout depends only on the track, so the card stays
+        rock-steady frame to frame and only the glow / status indicator animate."""
+        W, H = self.OVERLAY_W, self.OVERLAY_H
+        s = self.font_scale
+        bloom = self._audio_bloom
+        peak = self._audio_peak
+        phase = self._lyrics_fetch_phase(l_status)
+
+        art = int(58 * s)
+        title_px = int(19 * s)
+        artist_px = int(12.5 * s)
+        status_h = int(12 * s)
+        gap1, gap2, gap3 = int(11 * s), int(4 * s), int(9 * s)
+        total = art + gap1 + int(title_px * 1.25) + gap2 + int(artist_px * 1.25) + gap3 + status_h
+        k = min(1.0, (H * 0.86) / max(1, total))
+        if k < 1.0:
+            art, title_px, artist_px, status_h = int(art * k), int(title_px * k), int(artist_px * k), int(status_h * k)
+            gap1, gap2, gap3 = int(gap1 * k), int(gap2 * k), int(gap3 * k)
+            total = int(total * k)
+        art = max(32, art)
+
+        cx = W // 2
+        float_y = int(round(1.6 * s * math.sin(anim_t * 0.9)))
+        y0 = (H - total) // 2 + float_y
+
+        # Ambient glow behind the cover, breathing gently and swelling with the music
+        glow = self._fallback_glow_patch(art, accent)
+        g_mul = max(0.0, min(1.0, 0.50 + 0.12 * math.sin(anim_t * 1.7) + 0.45 * bloom))
+        g_mul = round(g_mul * 32) / 32.0
+        if g_mul < 0.99:
+            glow = glow.copy()
+            glow.putalpha(glow.getchannel("A").point(lambda p, m=g_mul: int(p * m)))
+        img.alpha_composite(glow, (cx - glow.width // 2, y0 + art // 2 - glow.height // 2))
+
+        cover = self._fallback_art_patch(album_art, art, accent, sec)
+        img.alpha_composite(cover, (cx - art // 2, y0))
+        d.rounded_rectangle([cx - art // 2, y0, cx + art // 2 - 1, y0 + art - 1], radius=max(4, int(art * 0.12)),
+                            outline=(255, 255, 255, 38), width=max(1, int(s * 0.5)))
+
+        max_w = int(W * 0.82)
+        y = y0 + art + gap1
+        t_txt, t_font = self._fit_text_font(d, title or "", "bold", title_px, max_w, max(12, int(title_px * 0.55)))
+        _, th = self._draw_centered_with_shadow(d, y, t_txt, t_font, (*text_col, 250), canvas_img=img)
+        y += max(th, int(title_px * 1.1)) + gap2
+        if artist:
+            a_txt, a_font = self._fit_text_font(d, artist, "reg", artist_px, max_w, max(10, int(artist_px * 0.6)))
+            _, ah = self._draw_centered_with_shadow(d, y, a_txt, a_font, (208, 215, 230, 205), shadow_alpha=170, canvas_img=img)
+            y += max(ah, int(artist_px * 1.1))
+        y += gap3
+
+        f_sub = self._font_cache["small"]
+        if phase == "loading":
+            # Three soft pulsing dots: lyrics are on their way
+            r0 = max(2.0, 3.0 * s)
+            sp = 11.0 * s
+            yc = y + status_h // 2
+            for i in range(3):
+                w = 0.5 + 0.5 * math.sin(anim_t * 4.2 - i * 0.9)
+                r = r0 * (0.75 + 0.35 * w)
+                col = _lerp_color((170, 178, 196), accent, 0.25 + 0.5 * w)
+                x = cx + (i - 1) * sp
+                d.ellipse([x - r, yc - r, x + r, yc + r], fill=(*col, int(120 + 120 * w)))
+        else:
+            # Small audio-reactive equaliser: the track is playing, just without synced words
+            bars = 5
+            bw = max(2, int(2.6 * s))
+            bg = max(2, int(2.4 * s))
+            x_start = cx - (bars * bw + (bars - 1) * bg) // 2
+            base = y + status_h
+            for i in range(bars):
+                lvl = 0.22 + 0.30 * (0.5 + 0.5 * math.sin(anim_t * (2.3 + i * 0.47) + i * 1.3)) + 0.48 * max(bloom, peak * 0.8)
+                bh = max(bw, int(status_h * min(1.0, lvl)))
+                col = _lerp_color((200, 208, 224), accent, 0.55)
+                x = x_start + i * (bw + bg)
+                d.rounded_rectangle([x, base - bh, x + bw, base], radius=bw // 2, fill=(*col, 205))
+            if phase == "missing":
+                self._draw_centered_with_shadow(d, base + int(5 * s), "No synced lyrics for this track", f_sub,
+                                                (196, 204, 220, 130), shadow_alpha=140, canvas_img=img)
+        return img
+
     def _render_no_lyrics_visualizer(
         self, img, d, lyrics, idx, eff_pos, anim_t, l_status, title, artist, accent, sec, text_col,
         style="Fisheye Visual", album_art=None
@@ -3363,6 +3593,9 @@ class SyncedLyricsOverlay:
                 img, d, lyrics, max(0, idx), -1, 0.0, eff_pos, anim_t,
                 title, artist, lock_screen=True, preview_text=nxt_txt or title
             )
+        if not lyrics:
+            # Lyrics missing or still loading: show the track itself, not an empty stage
+            return self._render_fallback_track_card(img, d, title, artist, l_status, anim_t, accent, sec, text_col, album_art)
         W, H = self.OVERLAY_W, self.OVERLAY_H
         cx, cy = W // 2, H // 2
         s = self.font_scale
