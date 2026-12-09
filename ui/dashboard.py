@@ -1445,6 +1445,7 @@ class UnifiedDashboard(ctk.CTk):
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_release)
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
         self.canvas.bind("<Configure>", self._on_resize)
+        self._bind_window_shortcuts()
 
         # One-click favourite looks from the keyboard: Ctrl+1/2/3 (Cmd on macOS)
         mod = "Command" if IS_MAC else "Control"
@@ -3115,6 +3116,74 @@ class UnifiedDashboard(ctk.CTk):
     def _toggle_mini_opacity(self):
         if getattr(self, "_mini_pill", None):
             self._mini_pill._trigger_hit("opacity")
+
+    # ── Keyboard shortcut / tray quick actions ──
+    def _shortcut_toggle_overlay(self):
+        self.verci_switch_var.set(not self.verci_switch_var.get())
+        self._on_verci_toggle()
+        self._show_status_toast(f"Lyrics overlay {'on' if self.verci_switch_var.get() else 'off'}")
+        self._render_sticky_header()
+
+    def _shortcut_toggle_click_through(self):
+        self.click_through_var.set(not self.click_through_var.get())
+        self._on_click_through_toggle()
+
+    def _shortcut_cycle_style(self, step: int = 1):
+        options = STYLE_OPTIONS
+        current = self.cfg_mgr.config["lyrics"].get("style", options[0])
+        index = options.index(current) if current in options else -1
+        style = options[(index + step) % len(options)]
+        self.cfg_mgr.config["lyrics"]["style"] = style
+        self.cfg_mgr.save_config()
+        self.engine.lyrics_engine.set_style(style)
+        self._show_status_toast(f"Lyric style: {style}")
+        self._render_hero_stage()
+        self._render_all_cards()
+
+    def _shortcut_cycle_backdrop_style(self):
+        styles = ["2-Blob Aura", "Lyrics Cutout", "Spinning Vinyl", "Music Video"]
+        cur = self.cfg_mgr.config["ambient"].get("backdrop_style", styles[0])
+        nxt = styles[(styles.index(cur) + 1) % len(styles)] if cur in styles else styles[0]
+        self._on_backdrop_style_change(nxt)
+        self._show_status_toast(f"Backdrop style: {nxt}")
+
+    def _shortcut_adjust_opacity(self, delta: float):
+        lyr = self.cfg_mgr.config["lyrics"]
+        try:
+            cur = float(lyr.get("overlay_opacity", 1.0))
+        except (TypeError, ValueError):
+            cur = 1.0
+        val = round(max(0.2, min(1.0, cur + delta)), 2)
+        lyr["overlay_opacity"] = val
+        self.cfg_mgr.save_config()
+        self.engine.lyrics_engine.set_overlay_opacity(val)
+        self._show_status_toast(f"Lyrics opacity {int(round(val * 100))}%")
+
+    def _bind_window_shortcuts(self):
+        """Window-level shortcuts (active while the dashboard has focus).
+
+        Same keys as the global hotkeys, so they still work if another app
+        already owns a global combo. On macOS Command is accepted too.
+        """
+        mods = ["Control-Shift"] + (["Command-Shift"] if sys.platform == "darwin" else [])
+        up = lambda: self._shortcut_adjust_opacity(0.1)
+        down = lambda: self._shortcut_adjust_opacity(-0.1)
+        actions = (
+            (("v", "V"), self._shortcut_toggle_overlay),
+            (("k", "K"), self._shortcut_toggle_click_through),
+            (("y", "Y"), lambda: self._shortcut_cycle_style(1)),
+            (("t", "T"), lambda: self._shortcut_cycle_style(-1)),
+            (("d", "D"), self._shortcut_cycle_backdrop_style),
+            (("bracketright", "braceright", "Up"), up),
+            (("bracketleft", "braceleft", "Down"), down),
+        )
+        for mod in mods:
+            for keys, fn in actions:
+                for k in keys:
+                    try:
+                        self.bind_all(f"<{mod}-{k}>", lambda _e, f=fn: (f(), "break")[1])
+                    except Exception:
+                        pass
 
     def _on_lumn_toggle(self):
         val = self.lumn_switch_var.get()

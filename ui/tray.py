@@ -47,17 +47,29 @@ def _get_mac_menu_cls(Foundation, objc):
             if self._mgr and self._mgr.on_toggle_backdrop:
                 self._mgr.on_toggle_backdrop()
 
-        def onCycleStyle_(self, _sender):
-            if self._mgr and self._mgr.on_cycle_style:
-                self._mgr.on_cycle_style()
-
-        def onToggleMiniOpacity_(self, _sender):
-            if self._mgr and self._mgr.on_toggle_mini_opacity:
-                self._mgr.on_toggle_mini_opacity()
-
         def onToggleLock_(self, _sender):
             if self._mgr:
                 self._mgr.on_toggle_lock_lyrics()
+
+        def onCycleStyle_(self, _sender):
+            if self._mgr:
+                self._mgr._call("on_cycle_style")
+
+        def onCycleBackdropStyle_(self, _sender):
+            if self._mgr:
+                self._mgr._call("on_cycle_backdrop_style")
+
+        def onOpacityUp_(self, _sender):
+            if self._mgr:
+                self._mgr._call("on_opacity_up")
+
+        def onOpacityDown_(self, _sender):
+            if self._mgr:
+                self._mgr._call("on_opacity_down")
+
+        def onMiniOpacity_(self, _sender):
+            if self._mgr:
+                self._mgr._call("on_toggle_mini_opacity")
 
         def onPreset_(self, sender):
             if self._mgr:
@@ -116,6 +128,9 @@ class SystemTrayManager:
         on_exit_all,
         on_toggle_backdrop=None,
         on_cycle_style=None,
+        on_cycle_backdrop_style=None,
+        on_opacity_up=None,
+        on_opacity_down=None,
         on_toggle_mini_opacity=None,
     ):
         self.on_show_dashboard = on_show_dashboard
@@ -128,6 +143,9 @@ class SystemTrayManager:
         self.on_exit_all = on_exit_all
         self.on_toggle_backdrop = on_toggle_backdrop
         self.on_cycle_style = on_cycle_style
+        self.on_cycle_backdrop_style = on_cycle_backdrop_style
+        self.on_opacity_up = on_opacity_up
+        self.on_opacity_down = on_opacity_down
         self.on_toggle_mini_opacity = on_toggle_mini_opacity
 
         self.icon = None
@@ -144,24 +162,51 @@ class SystemTrayManager:
         self.thread = threading.Thread(target=self._run_win, daemon=True)
         self.thread.start()
 
+    def _call(self, name):
+        cb = getattr(self, name, None)
+        if cb:
+            cb()
+
+    @staticmethod
+    def _label(text, combo=None):
+        # Win32 menus right-align text after a tab, like an accelerator hint.
+        return f"{text}\t{combo}" if combo and not IS_MAC else text
+
+    def _quick_items(self, pystray):
+        """Quick toggles that mirror the global keyboard shortcuts."""
+        L = self._label
+        items = [
+            pystray.MenuItem(L("Toggle Synced Lyrics", "Ctrl+Shift+V"), lambda: self.on_toggle_lyrics()),
+            pystray.MenuItem(L("Toggle Click-Through", "Ctrl+Shift+K"), lambda: self.on_toggle_lock_lyrics()),
+        ]
+        if self.on_cycle_style:
+            items.append(pystray.MenuItem(L("Next Lyric Style", "Ctrl+Shift+Y"), lambda: self._call("on_cycle_style")))
+        if self.on_cycle_backdrop_style:
+            items.append(pystray.MenuItem("Next Backdrop Style", lambda: self._call("on_cycle_backdrop_style")))
+        if self.on_opacity_up or self.on_opacity_down:
+            items.append(pystray.MenuItem("Lyrics Opacity", pystray.Menu(
+                pystray.MenuItem(L("Increase +10%", "Ctrl+Shift+]"), lambda: self._call("on_opacity_up")),
+                pystray.MenuItem(L("Decrease -10%", "Ctrl+Shift+["), lambda: self._call("on_opacity_down")),
+            )))
+        if self.on_toggle_mini_opacity:
+            items.append(pystray.MenuItem("Toggle Mini Player Opacity", lambda: self._call("on_toggle_mini_opacity")))
+        return items
+
     def _run_win(self):
         import pystray
         img = create_tray_icon_image()
+        L = self._label
         items = [
-            pystray.MenuItem("Open SoulsLights", lambda: self.on_show_dashboard(), default=True),
+            pystray.MenuItem(L("Open SoulsLights", "Ctrl+Shift+U"), lambda: self.on_show_dashboard(), default=True),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Toggle Live Stage", lambda: self.on_toggle_master()),
-            pystray.MenuItem("Toggle Edge Light", lambda: self.on_toggle_ambient()),
-            pystray.MenuItem("Toggle Synced Lyrics", lambda: self.on_toggle_lyrics()),
+            pystray.MenuItem(L("Toggle Edge Light", "Ctrl+Shift+L"), lambda: self.on_toggle_ambient()),
         ]
         if self.on_toggle_backdrop:
-            items.append(pystray.MenuItem("Cycle 2-Blob Backdrop", lambda: self.on_toggle_backdrop()))
-        if self.on_cycle_style:
-            items.append(pystray.MenuItem("Cycle Lyric Style", lambda: self.on_cycle_style()))
-        if self.on_toggle_mini_opacity:
-            items.append(pystray.MenuItem("Toggle Mini Player Opacity", lambda: self.on_toggle_mini_opacity()))
+            items.append(pystray.MenuItem(L("Cycle Backdrop Mode", "Ctrl+Shift+B"), lambda: self.on_toggle_backdrop()))
+        items.append(pystray.Menu.SEPARATOR)
+        items.extend(self._quick_items(pystray))
         items.extend([
-            pystray.MenuItem("Lock Lyrics Position", lambda: self.on_toggle_lock_lyrics()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Focus Scenes", pystray.Menu(
                 pystray.MenuItem("Cinema Immersion", lambda: self.on_select_preset("studio")),
@@ -226,15 +271,21 @@ class SystemTrayManager:
             _add("Open SoulsLights", "onShow:")
             menu.addItem_(AppKit.NSMenuItem.separatorItem())
             _add("Toggle Live Stage", "onToggleMaster:")
-            _add("Toggle Edge Light", "onToggleAmbient:")
-            _add("Toggle Synced Lyrics", "onToggleLyrics:")
+            _add("Toggle Edge Light  (⌃⇧L)", "onToggleAmbient:")
             if self.on_toggle_backdrop:
-                _add("Cycle 2-Blob Backdrop", "onToggleBackdrop:")
+                _add("Cycle Backdrop Mode  (⌃⇧B)", "onToggleBackdrop:")
+            menu.addItem_(AppKit.NSMenuItem.separatorItem())
+            _add("Toggle Synced Lyrics  (⌃⇧V)", "onToggleLyrics:")
+            _add("Toggle Click-Through  (⌃⇧K)", "onToggleLock:")
             if self.on_cycle_style:
-                _add("Cycle Lyric Style", "onCycleStyle:")
+                _add("Next Lyric Style  (⌃⇧Y)", "onCycleStyle:")
+            if self.on_cycle_backdrop_style:
+                _add("Next Backdrop Style", "onCycleBackdropStyle:")
+            if self.on_opacity_up or self.on_opacity_down:
+                _add("Lyrics Opacity +10%  (⌃⇧])", "onOpacityUp:")
+                _add("Lyrics Opacity -10%  (⌃⇧[)", "onOpacityDown:")
             if self.on_toggle_mini_opacity:
-                _add("Toggle Mini Player Opacity", "onToggleMiniOpacity:")
-            _add("Lock Lyrics Position", "onToggleLock:")
+                _add("Toggle Mini Player Opacity", "onMiniOpacity:")
             menu.addItem_(AppKit.NSMenuItem.separatorItem())
 
             sub_parent = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Focus Scenes", None, "")

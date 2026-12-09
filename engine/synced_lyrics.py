@@ -1703,6 +1703,7 @@ class SyncedLyricsOverlay:
             self.click_through = bool(v.get("click_through", True))
             self.fade_when_paused = bool(v.get("fade_when_paused", False))
             self.fade_delay_sec = max(1.0, min(60.0, float(v.get("fade_delay_sec", 8.0))))
+            self.overlay_opacity = max(0.2, min(1.0, float(v.get("overlay_opacity", 1.0))))
             self.parallax_enabled = bool(a.get("parallax_enabled", False))
             self.parallax_depth = max(0.0, min(1.0, float(a.get("parallax_depth", 0.35))))
             self.script_mode = v.get("script_mode", "Auto")
@@ -2008,6 +2009,10 @@ class SyncedLyricsOverlay:
     def set_fade_when_paused(self, enable: bool):
         with self._lock:
             self.fade_when_paused = bool(enable)
+
+    def set_overlay_opacity(self, opacity: float):
+        with self._lock:
+            self.overlay_opacity = max(0.2, min(1.0, float(opacity)))
 
     def set_fade_delay(self, seconds: float):
         with self._lock:
@@ -2738,6 +2743,7 @@ class SyncedLyricsOverlay:
                     if pause_since is None:
                         pause_since = now_loop
                     fade_target = 0.0 if fade_when_paused and now_loop - pause_since >= fade_delay_sec else 255.0
+                fade_target *= getattr(self, "overlay_opacity", 1.0)
                 overlay_alpha += (fade_target - overlay_alpha) * min(1.0, frame_dt * 3.4)
                 overlay_alpha = max(0.0, min(255.0, overlay_alpha))
 
