@@ -2610,6 +2610,13 @@ class SyncedLyricsOverlay:
                     fade_delay_sec = self.fade_delay_sec
                     parallax_on = self.parallax_enabled
                     parallax_depth = self.parallax_depth
+                    # Live-tunable settings: any dashboard slider change alters this tuple,
+                    # forcing a redraw on the next frame even when paused/idle.
+                    live_settings_sig = (
+                        self.font_name, round(self.font_scale, 3), round(off_sec, 3),
+                        round(parallax_depth, 2), getattr(self, "chromatic_beat_flash", False),
+                        self.script_mode,
+                    )
                     dirty_style = self._dirty_style
                     self._dirty_style = False
 
@@ -2776,6 +2783,7 @@ class SyncedLyricsOverlay:
                     round(self._parallax_x, 2) if parallax_on else 0.0,
                     round(self._parallax_y, 2) if parallax_on else 0.0,
                     round(xfade_u, 3) if xfade_from is not None else 1.0,
+                    live_settings_sig,
                 )
 
                 if sig != last_render_sig:

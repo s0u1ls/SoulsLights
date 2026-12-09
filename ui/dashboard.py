@@ -1604,6 +1604,10 @@ class UnifiedDashboard(ctk.CTk):
         if self._active_popover and self._popover_rect:
             px0, py0, px1, py1 = self._popover_rect
             if px0 <= x <= px1 and py0 <= y <= py1:
+                # Reset badges sit just above slider tracks; let them win over the slider's padded hit box.
+                for act, (ax0, ay0, ax1, ay1) in self._popover_hits:
+                    if act.startswith("pop:reset") and ax0 <= x <= ax1 and ay0 <= y <= ay1:
+                        return act
                 for sid, (sx0, sy0, sx1, sy1), smin, smax in self._popover_sliders:
                     if sx0 - 10 <= x <= sx1 + 10 and sy0 - 8 <= y <= sy1 + 8:
                         return f"slider:{sid}"
@@ -1933,9 +1937,11 @@ class UnifiedDashboard(ctk.CTk):
         return sx + sw
 
     def _draw_pop_slider(self, panel: Image.Image, x0: int, y0: int, sw: int, label: str, val_text: str, norm: float, sid: str, vmin: float, vmax: float, off_x: int, off_y: int, font_lbl, font_val, reset_act: str = None):
+        if reset_act is None and sid in self.SLIDER_DEFAULT_KEYS:
+            reset_act = f"reset_slider:{sid}"
         d = ImageDraw.Draw(panel)
         d.text((x0, y0), label, font=font_lbl, fill=(235, 232, 248, 225))
-        # Purple pill readout badge on right (clicking can reset if reset_act supplied)
+        # Purple pill readout badge on right (clicking resets this slider to its default)
         vw = int(d.textlength(val_text, font=font_val)) + 18
         vx0 = x0 + sw - vw
         vy0 = y0 - 2
@@ -2124,7 +2130,7 @@ class UnifiedDashboard(ctk.CTk):
             "Options": "Keybinds & General Options",
         }
         d.text((pad, 16), titles.get(key, key), font=f_title, fill=(248, 246, 255, 250))
-        if key in ("Lyrics", "Glow", "Screen"):
+        if key in self.RESET_GROUPS:
             reset_label = "Reset to Defaults"
             reset_font = _load_font("segoeui.ttf", 10)
             reset_w = int(d.textlength(reset_label, font=reset_font)) + 18
@@ -2473,6 +2479,8 @@ class UnifiedDashboard(ctk.CTk):
             self._nudge_offset(0, reset=True)
         elif act == "reset_defaults":
             self._reset_popover_defaults()
+        elif act.startswith("reset_slider:"):
+            self._reset_slider_default(act[13:])
         elif act.startswith("font:"):
             self._on_font_change(act[5:])
         elif act.startswith("spotify:"):
@@ -2538,7 +2546,8 @@ class UnifiedDashboard(ctk.CTk):
             val = act[11:]
             self.cfg_mgr.config["ambient"]["glow_style"] = val
             self.cfg_mgr.save_config()
-            self.engine.ambient_engine.set_glow_style(val)
+            if hasattr(self.engine.ambient_engine, "set_glow_style"):
+                self.engine.ambient_engine.set_glow_style(val)
             self._render_popover()
         elif act.startswith("bd_mode:"):
             self._on_backdrop_mode_change(act[8:])
@@ -2843,34 +2852,129 @@ class UnifiedDashboard(ctk.CTk):
         if val == "Music Video" and hasattr(self.media_mon, "refresh_music_video"):
             self.media_mon.refresh_music_video()
 
-    def _reset_popover_defaults(self):
-        section = self._active_popover
+    # Settings each popover's "Reset to Defaults" restores. Placement-type settings
+    # (lyric style, monitor assignment, window position, media source) are left alone.
+    RESET_GROUPS = {
+        "Lyrics": ("lyrics", (
+            "auto_sync_colors", "duet_split", "custom_accent_color", "custom_text_color",
+            "font", "font_scale", "sync_offset_ms", "click_through", "script_mode",
+        )),
+        "Glow": ("ambient", (
+            "glow_intensity", "glow_style", "thickness", "gradient_mode", "animation_mode",
+            "override_album_color", "color_1", "color_2", "custom_colors", "color_balance",
+            "audio_reactive", "chorus_boost", "chromatic_beat_flash",
+            "parallax_enabled", "parallax_depth",
+        )),
+        "Screen": ("ambient", (
+            "album_backdrop", "backdrop_style", "backdrop_darkness", "backdrop_blur",
+            "backdrop_film_grain", "backdrop_frost_vignette", "show_over_fullscreen",
+        )),
+        "Options": ("lyrics", ("fade_when_paused", "fade_delay_sec")),
+    }
+
+    # Slider id -> (config section, key) for per-slider "click badge to reset".
+    SLIDER_DEFAULT_KEYS = {
+        "font_scale": ("lyrics", "font_scale"),
+        "sync_offset": ("lyrics", "sync_offset_ms"),
+        "glow_intensity": ("ambient", "glow_intensity"),
+        "color_balance": ("ambient", "color_balance"),
+        "parallax_depth": ("ambient", "parallax_depth"),
+        "bg_depth": ("ambient", "backdrop_darkness"),
+        "bg_blur": ("ambient", "backdrop_blur"),
+        "fade_delay": ("lyrics", "fade_delay_sec"),
+    }
+
+    def _reset_slider_default(self, sid: str):
+        """Restore one slider's default and push it to its renderer immediately."""
+        spec = self.SLIDER_DEFAULT_KEYS.get(sid)
+        if not spec:
+            return
+        sec, key = spec
+        val = deepcopy(DEFAULT_CONFIG[sec][key])
+        self.cfg_mgr.config[sec][key] = val
+        eng = self.engine
+        amb = self.cfg_mgr.config["ambient"]
+        if sid == "font_scale":
+            eng.lyrics_engine.set_font_scale(val)
+        elif sid == "sync_offset":
+            eng.lyrics_engine.set_offset_ms(val)
+        elif sid == "glow_intensity":
+            eng.ambient_engine.set_intensity(val)
+        elif sid == "color_balance":
+            eng.ambient_engine.set_balance(val)
+        elif sid == "parallax_depth":
+            on = amb.get("parallax_enabled", False)
+            eng.backdrop_engine.set_parallax(on, val)
+            eng.lyrics_engine.set_parallax(on, val)
+        elif sid == "bg_depth":
+            eng.backdrop_engine.set_darkness(val)
+        elif sid == "bg_blur":
+            eng.backdrop_engine.set_blur(val)
+        elif sid == "fade_delay":
+            eng.lyrics_engine.set_fade_delay(val)
+        self.cfg_mgr.save_config()
+
+    def _reset_popover_defaults(self, section: str = None):
+        """Restore the open popover's style/effect settings to defaults, live."""
+        section = section or self._active_popover
+        group = self.RESET_GROUPS.get(section)
+        if not group:
+            return
+        sec, keys = group
+        target = self.cfg_mgr.config[sec]
+        prev = {k: deepcopy(target.get(k)) for k in keys}
+        for k in keys:
+            target[k] = deepcopy(DEFAULT_CONFIG[sec][k])
+        self.cfg_mgr.save_config()
+
+        eng = self.engine
         if section == "Lyrics":
-            old_display = self.cfg_mgr.config["lyrics"].get("primary_display", "Primary Display")
-            self.cfg_mgr.config["lyrics"] = deepcopy(DEFAULT_CONFIG["lyrics"])
-            self.auto_sync_var.set(DEFAULT_CONFIG["lyrics"]["auto_sync_colors"])
-            self.duet_split_var.set(DEFAULT_CONFIG["lyrics"]["duet_split"])
-            self.click_through_var.set(DEFAULT_CONFIG["lyrics"]["click_through"])
-            self.engine.lyrics_engine.reload_from_config()
-            if old_display != DEFAULT_CONFIG["lyrics"]["primary_display"]:
-                self.engine.restart_lyrics()
-        elif section in ("Glow", "Screen"):
-            self.cfg_mgr.config["ambient"] = deepcopy(DEFAULT_CONFIG["ambient"])
+            lyr = self.cfg_mgr.config["lyrics"]
+            self.auto_sync_var.set(lyr["auto_sync_colors"])
+            self.duet_split_var.set(lyr["duet_split"])
+            self.click_through_var.set(lyr["click_through"])
+            eng.lyrics_engine.reload_from_config()
+            if prev.get("click_through") != lyr["click_through"]:
+                eng.lyrics_engine.set_click_through(lyr["click_through"])
+            if prev.get("script_mode") != lyr["script_mode"]:
+                eng.lyrics_engine.retry_fetch()
+        elif section == "Glow":
             amb = self.cfg_mgr.config["ambient"]
             self.override_var.set(amb["override_album_color"])
             self.audio_react_var.set(amb["audio_reactive"])
             self.chorus_boost_var.set(amb["chorus_boost"])
+            eng.ambient_engine.reload_from_config()
+            if hasattr(eng.ambient_engine, "set_glow_style"):
+                eng.ambient_engine.set_glow_style(amb["glow_style"])
+            eng.ambient_engine.set_intensity(amb["glow_intensity"])
+            eng.backdrop_engine.set_audio_reactive(amb["audio_reactive"])
+            eng.backdrop_engine.set_chorus_boost(amb["chorus_boost"])
+            eng.backdrop_engine.set_parallax(amb["parallax_enabled"], amb["parallax_depth"])
+            eng.lyrics_engine.set_chorus_boost(amb["chorus_boost"])
+            eng.lyrics_engine.set_chromatic_beat_flash(amb["chromatic_beat_flash"])
+            eng.lyrics_engine.set_parallax(amb["parallax_enabled"], amb["parallax_depth"])
+        elif section == "Screen":
+            amb = self.cfg_mgr.config["ambient"]
             self.fs_var.set(amb["show_over_fullscreen"])
-            self.engine.ambient_engine.reload_from_config()
-            self.engine.backdrop_engine.reload_from_config()
-            self.engine.lyrics_engine.reload_from_config()
-            if amb["album_backdrop"] == "Off":
-                self.engine.stop_backdrop()
-            elif self.master_switch_var.get():
-                self.engine.start_backdrop()
-        else:
-            return
-        self.cfg_mgr.save_config()
+            eng.backdrop_engine.reload_from_config()
+            eng.backdrop_engine.set_darkness(amb["backdrop_darkness"])
+            eng.backdrop_engine.set_blur(amb["backdrop_blur"])
+            eng.backdrop_engine.set_film_grain(amb["backdrop_film_grain"])
+            eng.backdrop_engine.set_frost_vignette(amb["backdrop_frost_vignette"])
+            eng.backdrop_engine.set_show_over_fullscreen(amb["show_over_fullscreen"])
+            eng.ambient_engine.set_show_over_fullscreen(amb["show_over_fullscreen"])
+            eng.lyrics_engine._dirty_style = True
+            if prev.get("album_backdrop") != amb["album_backdrop"] or prev.get("backdrop_style") != amb["backdrop_style"]:
+                if amb["album_backdrop"] == "Off":
+                    eng.stop_backdrop()
+                elif self.master_switch_var.get():
+                    eng.start_backdrop()
+        elif section == "Options":
+            lyr = self.cfg_mgr.config["lyrics"]
+            eng.lyrics_engine.set_fade_when_paused(lyr["fade_when_paused"])
+            eng.lyrics_engine.set_fade_delay(lyr["fade_delay_sec"])
+        if hasattr(self, "_show_status_toast"):
+            self._show_status_toast(f"{section} settings reset to defaults")
         self._render_popover()
 
     def _set_lyric_text_color(self, hex_color: str):
