@@ -410,11 +410,15 @@ class AlbumBackdropEngine:
         self._blob_1 = None
         self._blob_2 = None
         self._reel_leak = None
-        self._grain_tex = self._build_grain_tex()
+        self._grain_frames = self._build_grain_frames()
+        self._grain_tick = 0
         self._tmp_a = Image.new("RGB", (self.SRC_W, self.SRC_H), (0, 0, 0))
         self._tmp_b = Image.new("RGB", (self.SRC_W, self.SRC_H), (0, 0, 0))
         self._vig_mul = self._build_vignette_mul()
         self._mv_vig_mul = self._build_vignette_mul(edge_level=205)
+        self._frost_mask, self._frost_milk, self._frost_tint = self._build_frost_masks()
+        self._vig_small = self._vig_mul.resize(self._frost_tint.size, Image.Resampling.BILINEAR)
+        self._mv_vig_small = self._mv_vig_mul.resize(self._frost_tint.size, Image.Resampling.BILINEAR)
 
         self.reload_from_config()
 
@@ -538,17 +542,78 @@ class AlbumBackdropEngine:
         vig = vig.filter(ImageFilter.GaussianBlur(radius=44))
         return Image.merge("RGB", (vig, vig, vig))
 
-    def _build_grain_tex(self):
-        """Pre-bakes subtle deterministic film grain for full-cover album scenes."""
-        import random
-        rng = random.Random(42)
-        buf = bytearray(self.SRC_W * self.SRC_H * 3)
-        for i in range(0, len(buf), 3):
-            v = rng.randint(0, 12)
-            buf[i] = v
-            buf[i + 1] = v
-            buf[i + 2] = v
-        return Image.frombytes("RGB", (self.SRC_W, self.SRC_H), bytes(buf))
+    GRAIN_FRAMES = 6        # cached grain plates, cycled to make the grain "live"
+    GRAIN_HOLD = 2          # render frames each plate is held (~24-30 grain fps at 60 fps)
+    GRAIN_SIGMA = 38.0      # effect_noise sigma (around 128)
+    GRAIN_GAIN = 0.34       # plate deviation from neutral 128; keeps the grain subtle
+
+    def _build_grain_frames(self):
+        """Pre-bakes a few monochrome grain plates centred on neutral grey (128).
+
+        They are blended with soft light: 128 leaves the pixel unchanged, so the grain
+        neither lightens nor darkens the scene, and like real film it shows most in the
+        midtones and least in deep blacks and highlights. Per frame the cost is one
+        C-level ImageChops pass; no noise is generated after startup.
+        """
+        frames = []
+        size = (self.SRC_W, self.SRC_H)
+        g = self.GRAIN_GAIN
+        lut = [max(0, min(255, int(round(128 + (v - 128) * g)))) for v in range(256)]
+        try:
+            for _ in range(self.GRAIN_FRAMES):
+                n = Image.effect_noise(size, self.GRAIN_SIGMA).point(lut)
+                frames.append(Image.merge("RGB", (n, n, n)))
+        except Exception:
+            frames = []
+        return frames
+
+    def _build_frost_masks(self):
+        """Pre-bakes the frosted-glass edge masks.
+
+        frost_mask: full-res L mask, 255 at the rim (blurred glass) fading to 0 in the clear center.
+        frost_milk: 1/8-res mask, a faint fraction of the rim, lifting it toward a cool milky tint.
+        frost_tint: 1/8-res tint plate. Tint and edge darkening are both done at 1/8 res,
+        so the only full-res work per frame is one masked paste.
+        """
+        w, h = self.SRC_W, self.SRC_H
+        mask = Image.new("L", (w, h), 255)
+        ix, iy = int(w * 0.10), int(h * 0.13)
+        ImageDraw.Draw(mask).rounded_rectangle([ix, iy, w - ix - 1, h - iy - 1], radius=96, fill=0)
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=58))
+        small = (max(1, w // 8), max(1, h // 8))
+        milk = mask.resize(small, Image.Resampling.BILINEAR).point(lambda v: int(v * 0.10))
+        tint = Image.new("RGB", small, (226, 232, 244))
+        return mask, milk, tint
+
+    def _apply_frost(self, scene, small_vig):
+        """Frosted glass rim: wide blur via 1/8 downscale, milky lift and edge darkening at low res,
+        then the glass is laid over the rim of the sharp scene through the soft mask."""
+        w, h = self.SRC_W, self.SRC_H
+        glass = scene.reduce(8)
+        if glass.size != self._frost_tint.size:
+            glass = glass.resize(self._frost_tint.size, Image.Resampling.BILINEAR)
+        glass = glass.filter(ImageFilter.GaussianBlur(radius=2))
+        glass = Image.composite(self._frost_tint, glass, self._frost_milk)
+        glass =ImageChops.multiply(glass, small_vig).resize((w, h), Image.Resampling.BILINEAR)
+        # Paste in place; never modify the cached base layers that some styles return as-is.
+        if scene is self._base_bg or scene is self._blob_base:
+            scene = scene.copy()
+        scene.paste(glass, (0, 0), self._frost_mask)
+        return scene
+
+    def _apply_post_fx(self, scene, mv: bool = False):
+        """Optional cinematic finish shared by every backdrop style: frosted edge, then film grain."""
+        if scene is None or scene.size != (self.SRC_W, self.SRC_H):
+            return scene
+        if scene.mode != "RGB":
+            scene = scene.convert("RGB")
+        if self.frost_vignette_enabled:
+            scene = self._apply_frost(scene, self._mv_vig_small if mv else self._vig_small)
+        if self.film_grain_enabled and self._grain_frames:
+            self._grain_tick += 1
+            plate = self._grain_frames[(self._grain_tick // self.GRAIN_HOLD) % len(self._grain_frames)]
+            scene = ImageChops.soft_light(scene, plate)
+        return scene
 
     def reload_from_config(self):
         if not self.cfg_mgr:
@@ -847,7 +912,7 @@ class AlbumBackdropEngine:
         lum = max(0.62, min(1.0, 0.48 + darkness * 0.60 + bloom * 0.10))
         fr = ImageEnhance.Brightness(fr).enhance(lum)
         fr = ImageEnhance.Color(fr).enhance(1.16)
-        return ImageChops.multiply(fr, self._mv_vig_mul) if self.frost_vignette_enabled else fr
+        return self._apply_post_fx(fr, mv=True)
 
     def _render_anim_frame(self, t_anim: float, peak: float = 0.0, bloom: float = 0.0, style: str = "2-Blob Aura", darkness: float = 0.34, blur_r: float = 7.5, parallax_x: float = 0.0, parallax_y: float = 0.0, parallax_depth: float = 0.35):
         """Composites 2 fluid blobs, the Lyrics Cutout scene, or a live Music Video behind lyrics."""
@@ -898,7 +963,7 @@ class AlbumBackdropEngine:
                 td.line([(piv_x, piv_y), (hx, hy)], fill=(255, 255, 255, 200), width=1)
                 td.rounded_rectangle([hx - 6, hy - 4, hx + 6, hy + 8], radius=2, fill=(32, 36, 46, 250), outline=(235, 240, 250, 220), width=1)
                 scene = rgba_sc.convert("RGB")
-            return ImageChops.multiply(scene, self._vig_mul) if self.frost_vignette_enabled else scene
+            return self._apply_post_fx(scene)
 
         is_reel = (style in ("Lyrics Cutout", "Music Video"))
 
@@ -937,7 +1002,7 @@ class AlbumBackdropEngine:
             base = self._base_bg
 
         if is_reel:
-            # Subtle drifting light-leak sweep + fine film grain, NO 2 blobs
+            # Subtle drifting light-leak sweep, NO 2 blobs (grain is added in _apply_post_fx)
             scene = base
             if self._reel_leak is not None:
                 lx = int(self.SRC_W * (0.5 + 0.45 * math.sin(t_anim * 0.42)))
@@ -945,14 +1010,12 @@ class AlbumBackdropEngine:
                 self._tmp_a.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
                 self._tmp_a.paste(self._reel_leak, (lx - self._reel_leak.width // 2, ly - self._reel_leak.height // 2))
                 scene = ImageChops.screen(scene, self._tmp_a)
-            if self.film_grain_enabled and self._grain_tex is not None:
-                scene = ImageChops.screen(scene, self._grain_tex)
             # Lyrics Cutout keeps the cover at full strength: the lyrics overlay lays a black sheet
             # over it and the lyric letters are punched through, so they show the cover itself.
-            return ImageChops.multiply(scene, self._vig_mul) if self.frost_vignette_enabled else scene
+            return self._apply_post_fx(scene)
 
         if self._blob_1 is None or self._blob_2 is None:
-            return ImageChops.multiply(base, self._vig_mul) if self.frost_vignette_enabled else base
+            return self._apply_post_fx(base)
 
         # 2-Blob Aura renders twin glowing plasma globes over deep velvet bokeh.
         blob_bg = self._blob_base if self._blob_base is not None else base
@@ -981,7 +1044,7 @@ class AlbumBackdropEngine:
 
         scene = ImageChops.screen(blob_bg, self._tmp_a)
         scene = ImageChops.screen(scene, self._tmp_b)
-        return ImageChops.multiply(scene, self._vig_mul) if self.frost_vignette_enabled else scene
+        return self._apply_post_fx(scene)
 
     def _run_loop(self):
         enable_high_res_timer()
