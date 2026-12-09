@@ -1644,6 +1644,8 @@ class SyncedLyricsOverlay:
         self.script_mode = "Auto"
         self.pos_x = None
         self.pos_y = None
+        self._mon_sig = None
+        self._geom_dirty = False
         self.parallax_enabled = False
         self.parallax_depth = 0.35
         self._parallax_x = 0.0
@@ -1706,19 +1708,154 @@ class SyncedLyricsOverlay:
             self.script_mode = v.get("script_mode", "Auto")
             self.pos_x = v.get("pos_x")
             self.pos_y = v.get("pos_y")
-            wanted = str(v.get("primary_display", "Primary Display"))
             mons = get_monitors()
-            prim = next((m for m in mons if m["primary"]), mons[0])
-            if wanted == "Primary Display":
-                self._mon = prim
-            else:
-                self._mon = next((m for m in mons if m["device"] == wanted), prim)
-            self.CENTER_W = min(1440, max(820, int(self._mon["w"] * 0.86)))
-            self.CENTER_H = min(720, max(440, int(self._mon["h"] * 0.74)))
+            self._mon = self._resolve_monitor(mons)
+            self._mon_sig = self._monitor_sig(mons)
+            self.CENTER_W, self.CENTER_H = self._stage_size_for(self._mon)
             self.OVERLAY_W = self.CENTER_W
             self.OVERLAY_H = self.CENTER_H
+            self._geom_dirty = True
             self._dirty_font = True
             self._dirty_style = True
+
+    # ---- Monitor memory, snapping and hot-plug fallback ----
+    _SNAP_ANCHORS = {
+        "Center": (0.5, 0.5), "Top": (0.5, 0.0), "Bottom": (0.5, 1.0),
+        "Left": (0.0, 0.5), "Right": (1.0, 0.5),
+        "Top Left": (0.0, 0.0), "Top Right": (1.0, 0.0),
+        "Bottom Left": (0.0, 1.0), "Bottom Right": (1.0, 1.0),
+    }
+
+    @staticmethod
+    def _monitor_sig(mons) -> tuple:
+        return tuple(sorted(
+            (str(m.get("device", "")), int(m["x"]), int(m["y"]), int(m["w"]), int(m["h"]), bool(m.get("primary")))
+            for m in mons
+        ))
+
+    @staticmethod
+    def _stage_size_for(m) -> tuple:
+        return (min(1440, max(820, int(m["w"] * 0.86))), min(720, max(440, int(m["h"] * 0.74))))
+
+    def _wanted_display(self) -> str:
+        if not self.cfg_mgr:
+            return "Primary Display"
+        return str(self.cfg_mgr.config.get("lyrics", {}).get("primary_display", "Primary Display"))
+
+    def _resolve_monitor(self, mons=None):
+        """Returns the remembered monitor, or the primary one while it is disconnected.
+
+        The remembered device name in config is never overwritten by the fallback, so the
+        stage returns to its monitor (and saved position) as soon as it is plugged back in.
+        """
+        mons = mons or get_monitors()
+        prim = next((m for m in mons if m.get("primary")), mons[0])
+        wanted = self._wanted_display()
+        if wanted == "Primary Display":
+            return prim
+        return next((m for m in mons if m.get("device") == wanted), prim)
+
+    @staticmethod
+    def _monitor_at(mons, x: int, y: int):
+        for m in mons:
+            if m["x"] <= x < m["x"] + m["w"] and m["y"] <= y < m["y"] + m["h"]:
+                return m
+        return None
+
+    @staticmethod
+    def _fit_pos_to_monitor(x: int, y: int, w: int, h: int, m):
+        """Clamps a saved stage position into monitor m, or None when it belongs elsewhere."""
+        mx, my, mw, mh = m["x"], m["y"], m["w"], m["h"]
+        cx, cy = x + w // 2, y + h // 2
+        if not (mx <= cx < mx + mw and my <= cy < my + mh):
+            return None
+        nx = max(mx, min(x, mx + mw - w)) if w <= mw else mx + (mw - w) // 2
+        ny = max(my, min(y, my + mh - h)) if h <= mh else my + (mh - h) // 2
+        return int(nx), int(ny)
+
+    def _on_overlay_moved(self, nx: int, ny: int):
+        """Called after the user drags the stage: remembers the position and the monitor it landed on."""
+        mons = get_monitors()
+        with self._lock:
+            if self._is_fullscreen_style(self.style):
+                return
+            self.pos_x = int(nx)
+            self.pos_y = int(ny)
+            dropped_on = self._monitor_at(mons, int(nx) + self.CENTER_W // 2, int(ny) + self.CENTER_H // 2)
+            if dropped_on is not None and dropped_on.get("device") != self._mon.get("device"):
+                self._mon = dropped_on
+                self.CENTER_W, self.CENTER_H = self._stage_size_for(dropped_on)
+                self._geom_dirty = True
+            if self.cfg_mgr:
+                lyr = self.cfg_mgr.config.setdefault("lyrics", {})
+                lyr["pos_x"] = self.pos_x
+                lyr["pos_y"] = self.pos_y
+                if dropped_on is not None:
+                    lyr["primary_display"] = "Primary Display" if dropped_on.get("primary") else dropped_on["device"]
+                self.cfg_mgr.save_config()
+
+    def snap_position(self, where: str = "Center"):
+        """Snaps the windowed stage to a centre/edge/corner anchor, or moves it to the next display.
+
+        Fullscreen styles always fill their monitor; the snapped position is still saved so the
+        windowed styles land there after switching back.
+        """
+        mons = get_monitors()
+        if where == "Next Display":
+            cur_dev = self._mon.get("device")
+            idx = next((i for i, m in enumerate(mons) if m.get("device") == cur_dev), -1)
+            m = mons[(idx + 1) % len(mons)]
+            if self.cfg_mgr:
+                self.cfg_mgr.config.setdefault("lyrics", {})["primary_display"] = (
+                    "Primary Display" if m.get("primary") else m["device"]
+                )
+            anchor = self._SNAP_ANCHORS["Center"]
+        else:
+            m = self._resolve_monitor(mons)
+            anchor = self._SNAP_ANCHORS.get(where, self._SNAP_ANCHORS["Center"])
+        w, h = self._stage_size_for(m)
+        margin = max(12, int(min(m["w"], m["h"]) * 0.03))
+        free_w = m["w"] - w - 2 * margin
+        free_h = m["h"] - h - 2 * margin
+        nx = m["x"] + margin + int(free_w * anchor[0]) if free_w >= 0 else m["x"] + (m["w"] - w) // 2
+        ny = m["y"] + margin + int(free_h * anchor[1]) if free_h >= 0 else m["y"] + (m["h"] - h) // 2
+        with self._lock:
+            self._mon = m
+            self._mon_sig = self._monitor_sig(mons)
+            self.CENTER_W, self.CENTER_H = w, h
+            self.pos_x = int(nx)
+            self.pos_y = int(ny)
+            self._geom_dirty = True
+            if self.cfg_mgr:
+                lyr = self.cfg_mgr.config.setdefault("lyrics", {})
+                lyr["pos_x"] = self.pos_x
+                lyr["pos_y"] = self.pos_y
+                self.cfg_mgr.save_config()
+            hwnd = self.hwnd
+            mac_win = self.mac_win
+            fs = self._is_fullscreen_style(self.style)
+        if fs:
+            return
+        if IS_WIN and hwnd:
+            user32.SetWindowPos(hwnd, self._z_anchor(), int(nx), int(ny), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
+        elif mac_win:
+            mac_win.set_geometry(int(nx), int(ny))
+
+    def _refresh_monitor_layout(self, force: bool = False) -> bool:
+        """Re-resolves the stage monitor after a disconnect, reconnect or resolution change.
+
+        Returns True when the stage geometry has to be re-applied by the render loop.
+        """
+        mons = get_monitors()
+        sig = self._monitor_sig(mons)
+        with self._lock:
+            if not force and sig == getattr(self, "_mon_sig", None):
+                return False
+            self._mon_sig = sig
+            m = self._resolve_monitor(mons)
+            self._mon = m
+            self.CENTER_W, self.CENTER_H = self._stage_size_for(m)
+        return True
 
     def force_refresh_lyrics(self):
         """Clears cached lyrics for the active track and triggers an immediate re-fetch."""
@@ -1896,27 +2033,7 @@ class SyncedLyricsOverlay:
         )
 
     def reset_position(self):
-        mons = get_monitors()
-        prim = [m for m in mons if m["primary"]] or mons[:1]
-        wanted = str(self.cfg_mgr.config.get("lyrics", {}).get("primary_display", "Primary Display")) if self.cfg_mgr else "Primary Display"
-        m = prim[0] if wanted == "Primary Display" else next((m for m in mons if m["device"] == wanted), prim[0])
-        self._mon = m
-        nx = m["x"] + (m["w"] - self.CENTER_W) // 2
-        ny = m["y"] + (m["h"] - self.CENTER_H) // 2
-        with self._lock:
-            self.pos_x = nx
-            self.pos_y = ny
-            if self.cfg_mgr:
-                self.cfg_mgr.config["lyrics"]["pos_x"] = nx
-                self.cfg_mgr.config["lyrics"]["pos_y"] = ny
-                self.cfg_mgr.save_config()
-            hwnd = self.hwnd
-            mac_win = self.mac_win
-            fs = self._is_fullscreen_style(self.style)
-        if IS_WIN and hwnd and not fs:
-            user32.SetWindowPos(hwnd, self._z_anchor(), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE)
-        elif mac_win and not fs:
-            mac_win.set_geometry(nx, ny)
+        self.snap_position("Center")
 
     def retry_fetch(self):
         if not self.media_mon:
@@ -2163,13 +2280,7 @@ class SyncedLyricsOverlay:
                 user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
                 rect = RECT()
                 if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                    with self._lock:
-                        self.pos_x = int(rect.left)
-                        self.pos_y = int(rect.top)
-                        if self.cfg_mgr:
-                            self.cfg_mgr.config["lyrics"]["pos_x"] = self.pos_x
-                            self.cfg_mgr.config["lyrics"]["pos_y"] = self.pos_y
-                            self.cfg_mgr.save_config()
+                    self._on_overlay_moved(int(rect.left), int(rect.top))
                 return 0
             return user32.DefWindowProcW(hwnd, msg, wp, lp)
 
@@ -2186,10 +2297,19 @@ class SyncedLyricsOverlay:
 
     def _get_center_pos(self):
         with self._lock:
-            if self.pos_x is not None and self.pos_y is not None:
-                return int(self.pos_x), int(self.pos_y)
-        m = self._mon
-        return m["x"] + (m["w"] - self.CENTER_W) // 2, m["y"] + (m["h"] - self.CENTER_H) // 2
+            px, py = self.pos_x, self.pos_y
+            m = self._mon
+            w, h = self.CENTER_W, self.CENTER_H
+        if px is not None and py is not None:
+            # A saved position only counts on the stage's current monitor; after a disconnect or
+            # resolution change it is clamped in, or the stage centres on the fallback monitor.
+            try:
+                fit = self._fit_pos_to_monitor(int(px), int(py), w, h, m)
+            except (TypeError, ValueError):
+                fit = None
+            if fit is not None:
+                return fit
+        return m["x"] + (m["w"] - w) // 2, m["y"] + (m["h"] - h) // 2
 
     def _build_flat_words(self, lyrics):
         flat = []
@@ -2414,15 +2534,7 @@ class SyncedLyricsOverlay:
             msg = wintypes.MSG()
         else:
             def _on_mac_dragged(nx, ny):
-                with self._lock:
-                    if self._is_fullscreen_style(self.style):
-                        return
-                    self.pos_x = int(nx)
-                    self.pos_y = int(ny)
-                    if self.cfg_mgr:
-                        self.cfg_mgr.config["lyrics"]["pos_x"] = self.pos_x
-                        self.cfg_mgr.config["lyrics"]["pos_y"] = self.pos_y
-                        self.cfg_mgr.save_config()
+                self._on_overlay_moved(int(nx), int(ny))
 
             self.mac_win = MacOverlayWindow(
                 x0, y0, w0, h0, role=self._desired_mac_role(self.style), click_through=eff_ct, on_move=_on_mac_dragged
@@ -2447,6 +2559,7 @@ class SyncedLyricsOverlay:
         last_presented = None
         xfade_from = None
         xfade_t0 = 0.0
+        last_mon_poll = time.perf_counter()
 
         try:
             while self.running:
@@ -2523,16 +2636,29 @@ class SyncedLyricsOverlay:
                     l_status_snap = self.lyrics_status
 
                 want_fs = self._is_fullscreen_style(style)
-                if want_fs != curr_is_fs:
+                # Monitor hot-plug / resolution watch: cheap enumeration every couple of seconds.
+                geom_dirty = False
+                if now_loop - last_mon_poll >= 2.0:
+                    last_mon_poll = now_loop
+                    try:
+                        geom_dirty = self._refresh_monitor_layout()
+                    except Exception:
+                        geom_dirty = False
+                with self._lock:
+                    geom_dirty = geom_dirty or self._geom_dirty
+                    self._geom_dirty = False
+                if want_fs != curr_is_fs or geom_dirty:
+                    fs_changed = want_fs != curr_is_fs
                     curr_is_fs = want_fs
-                    surf.dispose()
+                    mon = self._mon
                     if want_fs:
-                        nx, ny, nw, nh = self._mon["x"], self._mon["y"], self._mon["w"], self._mon["h"]
-                        self._apply_ex_style(self.hwnd, True)
+                        nx, ny, nw, nh = mon["x"], mon["y"], mon["w"], mon["h"]
                     else:
                         nx, ny = self._get_center_pos()
                         nw, nh = self.CENTER_W, self.CENTER_H
-                        self._apply_ex_style(self.hwnd, ct)
+                    if fs_changed:
+                        self._apply_ex_style(self.hwnd, True if want_fs else ct)
+                    resized = fs_changed or (nw, nh) != (self.OVERLAY_W, self.OVERLAY_H)
                     self.OVERLAY_W, self.OVERLAY_H = nw, nh
                     if IS_WIN:
                         user32.SetWindowPos(self.hwnd, self._z_anchor(), nx, ny, nw, nh, SWP_NOACTIVATE)
@@ -2540,11 +2666,17 @@ class SyncedLyricsOverlay:
                     elif self.mac_win:
                         self.mac_win.set_geometry(nx, ny, nw, nh)
                         self._sync_desktop_z_order(style)
-                    surf = LayeredSurface(nw, nh)
-                    surf.clear_surface()
-                    self._full_canvas = None
-                    self._prev_dirty_rect = None
-                    last_render_sig = None
+                    if resized:
+                        surf.dispose()
+                        surf = LayeredSurface(nw, nh)
+                        surf.clear_surface()
+                        self._full_canvas = None
+                        self._prev_dirty_rect = None
+                        last_render_sig = None
+                        if want_fs and not fs_changed:
+                            with self._lock:
+                                if self.current_track_key:
+                                    self._init_constellation_sky(mon["w"], mon["h"], self.current_track_key)
 
                 now_z = time.perf_counter()
                 if dirty_style or (now_z - last_z_sync >= 0.45):
