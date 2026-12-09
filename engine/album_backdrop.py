@@ -401,7 +401,9 @@ class AlbumBackdropEngine:
         self._vinyl_sheen = self._build_vinyl_sheen()
         self._vinyl_angle = 0.0
         self._vinyl_omega = 0.0
-        self._tonearm_u = 0.0
+        self._vinyl_spin_u = 0.0   # platter motor progress 0..1 (eased into omega)
+        self._vinyl_beat_w = 0.0   # low-passed bloom so beats never jerk the platter
+        self._tonearm_u = 0.0      # tonearm cue progress: 0 = at rest, 1 = on the groove
 
         # Pre-baked animated cover art, matching luminous blobs, light-leak, and grain
         self._base_bg = None
@@ -423,15 +425,107 @@ class AlbumBackdropEngine:
         self.reload_from_config()
 
     def _build_vinyl_sheen(self):
-        """Creates a soft studio diagonal light reflection for the turntable LP."""
+        """Anisotropic studio-light specular for the LP: a soft 'bow-tie' streak that
+        catches individual grooves, like a key light raking across a real record.
+        The reflection stays fixed relative to the viewer while the disc spins under it."""
         sz = 468
-        img = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        cx, cy = sz // 2, sz // 2
-        d.pieslice([14, 14, sz - 14, sz - 14], 215, 250, fill=(255, 255, 255, 34))
-        d.pieslice([14, 14, sz - 14, sz - 14], 35, 70, fill=(255, 255, 255, 30))
-        d.ellipse([cx - 98, cy - 98, cx + 98, cy + 98], fill=(0, 0, 0, 0))
-        return img.filter(ImageFilter.GaussianBlur(radius=8))
+        c = sz // 2
+        light_axis = 232.0  # degrees (PIL: 0 = east, clockwise); opposite lobe at +180
+
+        # Angular lobes: two narrow highlights on opposite sides of the spindle
+        ang = Image.new("L", (sz, sz), 0)
+        ad = ImageDraw.Draw(ang)
+        for deg in range(0, 360, 2):
+            diff = math.radians(deg + 1.0 - light_axis)
+            lobe = abs(math.cos(diff)) ** 18                 # main streak
+            lobe += 0.35 * abs(math.cos(diff)) ** 4          # soft shoulder
+            lobe *= 1.0 if math.cos(diff) > 0 else 0.72      # far lobe a little dimmer
+            ad.pieslice([0, 0, sz - 1, sz - 1], deg, deg + 2, fill=int(min(1.0, lobe) * 255))
+        ang = ang.filter(ImageFilter.GaussianBlur(radius=3))
+
+        # Groove mask: fine bright ridges so the light breaks up into thin arcs,
+        # plus darker blank bands between tracks
+        grv = Image.new("L", (sz, sz), 0)
+        gd = ImageDraw.Draw(grv)
+        gd.ellipse([c - 214, c - 214, c + 214, c + 214], fill=70)
+        for rg in range(94, 214, 2):
+            v = 255 if (rg // 2) % 3 else 150
+            if rg in (128, 129, 160, 161, 188, 189):
+                v = 40
+            gd.ellipse([c - rg, c - rg, c + rg, c + rg], outline=v, width=1)
+        gd.ellipse([c - 90, c - 90, c + 90, c + 90], fill=0)
+        grv = grv.filter(ImageFilter.GaussianBlur(radius=0.6))
+
+        # Radial envelope: strongest mid-disc, fading at the label and outer rim
+        env = Image.new("L", (sz, sz), 0)
+        ed = ImageDraw.Draw(env)
+        for rg in range(216, 88, -2):
+            u = (rg - 90) / 126.0
+            v = math.sin(math.pi * max(0.0, min(1.0, u))) ** 0.7
+            ed.ellipse([c - rg, c - rg, c + rg, c + rg], fill=int(v * 255))
+
+        alpha = ImageChops.multiply(ImageChops.multiply(ang, grv), env)
+        alpha = alpha.point(lambda p: int(p * 0.36))  # keep it subtle (~92 peak)
+        # A broad, very soft bloom under the streak so it reads as light, not stripes
+        glow = ImageChops.multiply(ang, env).filter(ImageFilter.GaussianBlur(radius=10)).point(lambda p: int(p * 0.09))
+        alpha = ImageChops.add(alpha, glow)
+        img = Image.new("RGBA", (sz, sz), (236, 242, 255, 0))
+        img.putalpha(alpha)
+        return img
+
+    # Turntable choreography timings (seconds)
+    _VINYL_SPIN_UP_S = 1.3     # motor torque ramp to full speed
+    _VINYL_SPIN_DOWN_S = 2.6   # platter coasts down after the arm is lifted
+    _TONEARM_CUE_S = 1.9       # full lift -> swing -> drop sequence
+    _VINYL_BASE_OMEGA = 0.95   # rad/s at rest tempo
+
+    @staticmethod
+    def _ease(u: float) -> float:
+        u = max(0.0, min(1.0, u))
+        return u * u * (3.0 - 2.0 * u)
+
+    def _step_vinyl(self, dt: float, playing: bool, bloom: float):
+        """Advances the turntable: platter spin-up/coast-down and the tonearm cue.
+
+        On play the platter spins up first and the arm only cues in once it is
+        turning; on pause the arm lifts off first and only then does the platter
+        coast to a stop, mirroring how a real deck is handled."""
+        arm_down = self._tonearm_lowered()
+        spin_on = playing or arm_down > 0.02
+        if spin_on:
+            self._vinyl_spin_u = min(1.0, self._vinyl_spin_u + dt / self._VINYL_SPIN_UP_S)
+        else:
+            self._vinyl_spin_u = max(0.0, self._vinyl_spin_u - dt / self._VINYL_SPIN_DOWN_S)
+        self._vinyl_beat_w += (bloom - self._vinyl_beat_w) * min(1.0, dt * 1.4)
+        self._vinyl_omega = self._VINYL_BASE_OMEGA * self._ease(self._vinyl_spin_u) * (1.0 + 0.3 * self._vinyl_beat_w)
+        self._vinyl_angle = (self._vinyl_angle + dt * self._vinyl_omega) % (2.0 * math.pi)
+
+        arm_target = 1.0 if (playing and self._vinyl_spin_u > 0.35) else 0.0
+        step = dt / self._TONEARM_CUE_S
+        if arm_target > self._tonearm_u:
+            self._tonearm_u = min(1.0, self._tonearm_u + step)
+        else:
+            self._tonearm_u = max(0.0, self._tonearm_u - step)
+
+    # Tonearm cue phases along _tonearm_u: lift [0, .18], swing [.18, .72], drop [.72, 1]
+    def _tonearm_swing(self) -> float:
+        return self._ease((self._tonearm_u - 0.18) / 0.54)
+
+    def _tonearm_lowered(self) -> float:
+        return self._ease((self._tonearm_u - 0.72) / 0.28)
+
+    def _tonearm_height(self) -> float:
+        return max(0.0, self._ease(self._tonearm_u / 0.18) - self._tonearm_lowered())
+
+    def _vinyl_sheen_for(self, tilt_deg: float):
+        """Returns the sheen rotated by a small, quantised light tilt (cached)."""
+        key = int(round(max(-8.0, min(8.0, tilt_deg)) / 2.0)) * 2
+        cache = self.__dict__.setdefault("_vinyl_sheen_cache", {})
+        im = cache.get(key)
+        if im is None:
+            im = self._vinyl_sheen if key == 0 else self._vinyl_sheen.rotate(key, resample=Image.Resampling.BICUBIC)
+            cache[key] = im
+        return im
 
     def _download_mv_worker(self, url: str, gen: int):
         if not url:
@@ -949,19 +1043,30 @@ class AlbumBackdropEngine:
                 vy0 = (self.SRC_H - rot_disc.height) // 2
                 rgba_sc.alpha_composite(rot_disc, (vx0, vy0))
                 if self._vinyl_sheen is not None:
-                    rgba_sc.alpha_composite(self._vinyl_sheen, (vx0, vy0))
-                # Articulated sleek turntable tonearm pivoting onto the groove on play & lifting off on pause
+                    # Static key-light reflection; tilts a few degrees with parallax so it
+                    # feels like light sitting on the grooves rather than painted on.
+                    rgba_sc.alpha_composite(self._vinyl_sheen_for(parallax_x * parallax_depth * 14.0), (vx0, vy0))
+                # Articulated tonearm: lifts on its cue, swings over the groove, then lowers (reverse on pause)
                 td = ImageDraw.Draw(rgba_sc)
                 piv_x = vx0 + rot_disc.width - 20
                 piv_y = vy0 + 32
-                arm_ang = math.radians(118.0 + 18.0 * self._tonearm_u)
-                len_arm = 168.0
-                hx = int(piv_x + math.cos(arm_ang) * len_arm)
-                hy = int(piv_y + math.sin(arm_ang) * len_arm)
+                arm_h = self._tonearm_height()
+                arm_ang = math.radians(118.0 + 18.0 * self._tonearm_swing())
+                len_arm = 168.0 + 3.0 * arm_h  # lifted arm sits closer to the viewer
+                hx = piv_x + math.cos(arm_ang) * len_arm
+                hy = piv_y + math.sin(arm_ang) * len_arm
+                # Contact shadow: tight when resting on the record, wider and fainter when raised
+                sh_dx = 3.0 + 9.0 * arm_h
+                sh_dy = 4.0 + 12.0 * arm_h
+                sh_a = int(110 - 55 * arm_h)
+                sx, sy = hx + sh_dx, hy + sh_dy
+                td.line([(piv_x + 2, piv_y + 3), (sx, sy)], fill=(0, 0, 0, sh_a), width=6)
+                td.rounded_rectangle([sx - 7, sy - 5, sx + 7, sy + 9], radius=3, fill=(0, 0, 0, sh_a))
                 td.ellipse([piv_x - 12, piv_y - 12, piv_x + 12, piv_y + 12], fill=(42, 46, 58, 240), outline=(215, 222, 238, 190), width=2)
                 td.line([(piv_x, piv_y), (hx, hy)], fill=(215, 222, 236, 230), width=4)
-                td.line([(piv_x, piv_y), (hx, hy)], fill=(255, 255, 255, 200), width=1)
-                td.rounded_rectangle([hx - 6, hy - 4, hx + 6, hy + 8], radius=2, fill=(32, 36, 46, 250), outline=(235, 240, 250, 220), width=1)
+                td.line([(piv_x, piv_y), (hx, hy)], fill=(255, 255, 255, int(200 + 40 * arm_h)), width=1)
+                hs = 6.0 + 1.2 * arm_h
+                td.rounded_rectangle([hx - hs, hy - 4 - arm_h, hx + hs, hy + 8 + arm_h], radius=2, fill=(32, 36, 46, 250), outline=(235, 240, 250, 220), width=1)
                 scene = rgba_sc.convert("RGB")
             return self._apply_post_fx(scene)
 
@@ -1177,14 +1282,7 @@ class AlbumBackdropEngine:
                 self._parallax_x += (target_px - self._parallax_x) * min(1.0, dt * 3.2)
                 self._parallax_y += (target_py - self._parallax_y) * min(1.0, dt * 3.2)
 
-                target_omega = (0.95 + bloom * 0.35) if (is_playing and style_str == "Spinning Vinyl") else 0.0
-                if target_omega > self._vinyl_omega:
-                    self._vinyl_omega = min(target_omega, self._vinyl_omega + dt * 2.2)
-                else:
-                    self._vinyl_omega = max(0.0, self._vinyl_omega * math.exp(-dt * 2.0))
-                self._vinyl_angle = (self._vinyl_angle + dt * self._vinyl_omega) % (2.0 * math.pi)
-                target_arm = 1.0 if (is_playing and style_str == "Spinning Vinyl") else 0.0
-                self._tonearm_u += (target_arm - self._tonearm_u) * min(1.0, dt * 5.0)
+                self._step_vinyl(dt, is_playing and style_str == "Spinning Vinyl", bloom)
 
                 if style_str == "Music Video":
                     mv_step_ok = (now - getattr(self, "_mv_last_step", 0.0)) >= 0.041
