@@ -496,6 +496,23 @@ class BloomScene:
         if not seq:
             return layers, settled, []
         G = self._stack_pos(starts, t)
+        n = len(seq)
+
+        def world_x(k):
+            # Each word keeps its own place in the scene, left or right of centre.
+            if k < 0 or k >= n:
+                return 0.0
+            _s, _e, txt, ic, _i = seq[k]
+            h = _hash32(k * 7919 + 17)
+            side = 1.0 if (h & 0x100) else -1.0
+            mag = 0.08 + 0.36 * ((h >> 8) & 0xFF) / 255.0
+            return side * mag * self.hero_size(txt, ic, base_px, W)
+
+        # The view pans across to the word being sung (following the same eased steps as the
+        # stack), so words do not slide to the centre; the camera comes to them.
+        k0 = int(math.floor(G))
+        fr = G - k0
+        cam = world_x(k0) + (world_x(k0 + 1) - world_x(k0)) * fr if k0 >= 0 else world_x(0) * max(0.0, 1.0 + G)
         Y0 = H * 0.565 + 0.26 * base_px
         n = len(seq)
         k_lo = max(0, int(math.floor(G)) - 1)
@@ -535,10 +552,8 @@ class BloomScene:
                     if 0.0 < vis < 1.0:
                         settled = False
                     alpha *= vis
-                h = _hash32(k * 7919 + 17)
-                side = 1.0 if (h & 0x100) else -1.0
-                mag = 0.04 + 0.26 * ((h >> 8) & 0xFF) / 255.0
-                x = W * 0.5 + side * mag * Fk * xf
+                # Nearer words shift more than far ones as the view pans (depth parallax).
+                x = W * 0.5 + (world_x(k) - cam) * sc
                 y = Y0 + dy * base_px
                 pink = 0.0
                 # Fast passages get a shorter, softer flare so the screen is not pink non-stop.
@@ -570,7 +585,7 @@ class BloomScene:
                 alpha = (1.0 - e) ** 1.25 * fade
                 if alpha <= 0.004:
                     continue
-                layers.append(("exit", k, text, icon, Fk, sc, W * 0.5, y, alpha, 0.0, e))
+                layers.append(("exit", k, text, icon, Fk, sc, W * 0.5 + (world_x(k) - cam) * sc, y, alpha, 0.0, e))
         streaks = []
         j = bisect.bisect_right(starts, t) - 1
         while j >= 0 and t - starts[j] < STREAK_LIFE:
