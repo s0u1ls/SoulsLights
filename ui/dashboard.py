@@ -61,7 +61,7 @@ STYLE_CATALOG = [
     ("Branches", "Motion scenes", "A glowing curve draws itself as each word lights a pin node.", (12, 56, 40), (48, 134, 88)),
     ("Web", "Motion scenes", "Each line spins into an orbital spiderweb around a silver spider.", (42, 26, 14), (176, 96, 36)),
     ("Constellation", "Motion scenes", "Full-line random starfield connected by glowing shooting stars.", (24, 20, 64), (92, 72, 146)),
-    ("Bloom", "Kinetic type", "One huge glowing word zooms up out of a vivid album-colour wash, the last words stacked above it.", (40, 16, 70), (236, 64, 110)),
+    ("Bloom", "Kinetic type", "The sung word glows large over the blurred album cover, the next words waiting above; each new word rushes past you.", (40, 16, 70), (236, 64, 110)),
     ("Karaoke", "Kinetic type", "Black-weight poster line on blurred album colour, active word lit with a caret.", (58, 12, 40), (232, 92, 150)),
     ("Native Design", "Phone screens", "Lyrics arrive live as a clean iOS message thread.", (12, 46, 84), (48, 118, 176)),
 ]
@@ -558,47 +558,49 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
         d.text((bx0 + int(bw * 0.30) + 6, b2_y0 + int(2.5 * s)), "You know I don't play", font=f_tiny, fill=(255, 255, 255, 255))
 
     elif style_name == "Bloom":
+        # Blurred cover colours (warm top, red sides, blue centre, dark floor) with the sung word
+        # large and the next words waiting above it, smaller and fainter.
         if radius:
-            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(40, 22, 150, 255))
+            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(48, 26, 150, 255))
         else:
-            d.rectangle([0, 0, w, h], fill=(40, 22, 150, 255))
+            d.rectangle([0, 0, w, h], fill=(48, 26, 150, 255))
         bloom_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         bd = ImageDraw.Draw(bloom_im)
-        bd.ellipse([-w * 0.45, -h * 0.10, w * 0.40, h * 1.10], fill=(240, 30, 80, 235))
-        bd.ellipse([w * 0.60, -h * 0.10, w * 1.45, h * 1.10], fill=(240, 30, 80, 220))
-        bd.ellipse([w * 0.15, -h * 0.70, w * 0.85, h * 0.30], fill=(255, 150, 50, 230))
+        bd.ellipse([-w * 0.45, -h * 0.05, w * 0.32, h * 1.10], fill=(236, 28, 92, 235))
+        bd.ellipse([w * 0.68, -h * 0.05, w * 1.45, h * 1.10], fill=(236, 28, 92, 220))
+        bd.ellipse([w * 0.12, -h * 0.75, w * 0.88, h * 0.26], fill=(255, 150, 40, 235))
+        bd.rectangle([0, int(h * 0.78), w, h], fill=(40, 10, 40, 210))
         bloom_im = bloom_im.filter(ImageFilter.GaussianBlur(radius=max(4, int(h * 0.15))))
         img.alpha_composite(bloom_im, (0, 0))
         if radius:
             mask = Image.new("L", (w, h), 0)
             ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
             img.putalpha(Image.composite(img.getchannel("A"), mask, mask))
-        d = ImageDraw.Draw(img)
-        f_big = _load_font("segoeuib.ttf", max(9, int((120 if is_hero else 30) * s)))
-        f_sm = _load_font("segoeuib.ttf", max(6, int((34 if is_hero else 10) * s)))
-        f_xs = _load_font("segoeuib.ttf", max(6, int((24 if is_hero else 8) * s)))
-        rise_p = 0.5 + 0.5 * math.sin(t_phase * 2.2)
-        y_word = int(h * 0.60)
-        d.text((cx + int((26 if is_hero else 7) * s), int(h * 0.27)), "would", font=f_xs,
-               fill=(240, 236, 252, 150), anchor="mm")
-        d.text((cx - int((18 if is_hero else 5) * s), int(h * 0.37)), "die for", font=f_sm,
-               fill=(240, 236, 252, 230), anchor="mm")
+        big_px = max(9, int((116 if is_hero else 30) * s))
+        y_word = int(h * 0.62)
+        words = (("Baby,", 0.42, 92, 0.30, -0.10), ("you", 0.46, 158, 0.27, 0.06), ("for", 0.53, 240, 0.21, -0.06))
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        ld = ImageDraw.Draw(layer)
+        for txt, k, a_, dy, dx in words:
+            fk = _load_font("segoeuib.ttf", max(6, int(big_px * k)))
+            ld.text((cx + int(dx * big_px), y_word - int(dy * h) - int(big_px * 0.32)), txt, font=fk,
+                    fill=(250, 246, 252, a_), anchor="ms")
         if is_hero:
-            # Zoom streak: faint ghosts below the word on their own layer (ImageDraw would
-            # overwrite the card's alpha instead of blending), softened and composited.
-            streak = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            sd = ImageDraw.Draw(streak)
-            for gi in range(5):
-                sd.text((cx, y_word + int((5 - gi) * 14 * s * rise_p)), "you", font=f_big,
-                        fill=(255, 255, 255, int((22 + gi * 14) * rise_p)), anchor="mm")
-            streak = streak.filter(ImageFilter.GaussianBlur(radius=max(2, int(5 * s))))
+            # The previous word rushing down past the viewer, smeared.
+            smear_p = 0.5 + 0.5 * math.sin(t_phase * 2.2)
+            sm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            ImageDraw.Draw(sm).text((cx, int(h * 0.98)), "would", font=_load_font("segoeuib.ttf", int(big_px * 1.6)),
+                                    fill=(255, 200, 232, int(70 * smear_p)), anchor="ms")
+            sm = sm.filter(ImageFilter.BoxBlur((max(1, int(2 * s)), max(4, int(26 * s)))))
+            layer.alpha_composite(sm)
             glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            ImageDraw.Draw(glow).text((cx, y_word), "you", font=f_big, fill=(255, 220, 240, 170), anchor="mm")
-            glow = glow.filter(ImageFilter.GaussianBlur(radius=max(4, int(18 * s))))
-            img.alpha_composite(streak)
-            img.alpha_composite(glow)
-            d = ImageDraw.Draw(img)
-        d.text((cx, y_word), "you", font=f_big, fill=(255, 255, 255, 245), anchor="mm")
+            ImageDraw.Draw(glow).text((cx, y_word), "die", font=_load_font("segoeuib.ttf", big_px),
+                                      fill=(255, 196, 228, 190), anchor="ms")
+            glow = glow.filter(ImageFilter.GaussianBlur(radius=max(4, int(12 * s))))
+            layer.alpha_composite(glow)
+        img.alpha_composite(layer)
+        d = ImageDraw.Draw(img)
+        d.text((cx, y_word), "die", font=_load_font("segoeuib.ttf", big_px), fill=(255, 251, 251, 250), anchor="ms")
 
     elif style_name == "Karaoke":
         if radius:

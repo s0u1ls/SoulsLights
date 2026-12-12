@@ -367,6 +367,21 @@ class LayeredSurface:
         self.pt_src = POINT(0, 0)
         self.size = SIZE(self.width, self.height)
 
+    def pixel_buffer(self):
+        """The DIB's BGRA pixels as a writable ctypes array (None if the DIB is gone).
+
+        Renderers that draw straight into this memory skip the per-frame conversion copy; the
+        array is only valid until dispose(), and a new surface yields a new buffer.
+        """
+        if not self.ppv_bits or not self.ppv_bits.value:
+            return None
+        buf = getattr(self, "_pixbuf", None)
+        if buf is None or getattr(self, "_pixbuf_addr", None) != self.ppv_bits.value:
+            buf = (ctypes.c_ubyte * (self.width * self.height * 4)).from_address(self.ppv_bits.value)
+            self._pixbuf = buf
+            self._pixbuf_addr = self.ppv_bits.value
+        return buf
+
     def upload_pil_rgba(self, pil_img):
         """Copies a PIL RGBA image (premultiplied BGRa) directly into the DIB."""
         if not self.ppv_bits or not self.ppv_bits.value:
@@ -397,52 +412,55 @@ class LayeredSurface:
         if self.ppv_bits and self.ppv_bits.value:
             ctypes.memset(self.ppv_bits, 0, self.width * self.height * 4)
 
+    def _pil_view(self):
+        """A PIL image mapped onto the DIB pixels (BGRA bytes), for C-speed pastes into it."""
+        buf = self.pixel_buffer()
+        if buf is None:
+            return None
+        v = getattr(self, "_pil_view_img", None)
+        if v is None or getattr(self, "_pil_view_addr", None) != self.ppv_bits.value:
+            from PIL import Image
+            v = Image.frombuffer("RGBA", (self.width, self.height), buf, "raw", "RGBA", 0, 1)
+            v.readonly = 0
+            self._pil_view_img = v
+            self._pil_view_addr = self.ppv_bits.value
+        return v
+
     def upload_rect_rgba(self, sub_img, rect, prev_rect=None):
-        """Fast dirty-rectangle RGBA upload into a large DIB (zeroing only prev_rect if given)."""
+        """Fast dirty-rectangle RGBA upload into a large DIB (zeroing only prev_rect if given).
+
+        Rows are copied by PIL in C through a view of the DIB (a Python loop over rows cost
+        several ms when many small rectangles are pushed per frame).
+        """
         if not self.ppv_bits or not self.ppv_bits.value:
             return
+        view = self._pil_view()
+        if view is None:
+            return
         w, h = self.width, self.height
-        stride = w * 4
-        base_addr = self.ppv_bits.value
-        dib_arr = (ctypes.c_ubyte * (h * stride)).from_address(base_addr)
-        mv = memoryview(dib_arr).cast("B")
-
         if prev_rect:
             px0, py0, px1, py1 = prev_rect
             px0 = max(0, px0); py0 = max(0, py0)
             px1 = min(w, px1); py1 = min(h, py1)
             if px1 > px0 and py1 > py0:
-                if px0 == 0 and px1 == w:
-                    ctypes.memset(base_addr + py0 * stride, 0, (py1 - py0) * stride)
-                else:
-                    pw4 = (px1 - px0) * 4
-                    zero_row = b"\x00" * pw4
-                    for yy in range(py0, py1):
-                        off = yy * stride + px0 * 4
-                        mv[off : off + pw4] = zero_row
-
+                view.paste((0, 0, 0, 0), (px0, py0, px1, py1))
         if sub_img is None or rect is None:
             return
         x0, y0, x1, y1 = rect
-        x0 = max(0, x0); y0 = max(0, y0)
-        x1 = min(w, x1); y1 = min(h, y1)
-        if x1 <= x0 or y1 <= y0:
+        cx0, cy0 = max(0, x0), max(0, y0)
+        cx1, cy1 = min(w, x1), min(h, y1)
+        if cx1 <= cx0 or cy1 <= cy0:
             return
-        cw, ch = x1 - x0, y1 - y0
-        if sub_img.size != (cw, ch):
-            sub_img = sub_img.resize((cw, ch))
+        from PIL import Image
+        if sub_img.size != (x1 - x0, y1 - y0):
+            sub_img = sub_img.resize((x1 - x0, y1 - y0))
         if sub_img.mode != "RGBA":
             sub_img = sub_img.convert("RGBA")
-        raw_bytes = sub_img.tobytes("raw", "BGRa")
-        if x0 == 0 and x1 == w:
-            ctypes.memmove(base_addr + y0 * stride, raw_bytes, len(raw_bytes))
-            return
-        raw = memoryview(raw_bytes)
-        cw4 = cw * 4
-        for yy in range(ch):
-            si = yy * cw4
-            di = (y0 + yy) * stride + x0 * 4
-            mv[di : di + cw4] = raw[si : si + cw4]
+        if (cx0, cy0, cx1, cy1) != (x0, y0, x1, y1):
+            sub_img = sub_img.crop((cx0 - x0, cy0 - y0, cx1 - x0, cy1 - y0))
+        raw = sub_img.tobytes("raw", "BGRa")
+        conv = Image.frombuffer("RGBA", sub_img.size, raw, "raw", "RGBA", 0, 1)
+        view.paste(conv, (cx0, cy0))
 
     def upload_edge_strips(self, rgb_lo, m_top, m_bot, m_left, m_right, strip_px: int, drop_lo=None):
         """Fast path for rim overlays: updates only the 4 outer border strips into the DIB."""
@@ -511,12 +529,15 @@ class LayeredSurface:
         ))
 
     def dispose(self):
+        self._pixbuf = None
+        self._pil_view_img = None
         if self.hdc_mem and self.old_obj:
             gdi32.SelectObject(self.hdc_mem, self.old_obj)
             self.old_obj = None
         if self.h_bitmap:
             gdi32.DeleteObject(self.h_bitmap)
             self.h_bitmap = None
+            self.ppv_bits = ctypes.c_void_p()
         if self.hdc_mem:
             gdi32.DeleteDC(self.hdc_mem)
             self.hdc_mem = None

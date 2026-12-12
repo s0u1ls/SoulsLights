@@ -28,6 +28,7 @@ from core.platform_utils import (
     load_truetype_safe, load_scalable_default_font,
     needs_complex_shaping, font_is_bold, shape_measure_text, shape_render_mask
 )
+from engine.bloom_style import BloomScene
 
 if IS_WIN:
     import ctypes
@@ -924,6 +925,79 @@ def _build_fisheye_mesh(w: int, h: int, k_strength: float, zoom_base: float = 0.
     return mesh
 
 
+
+_NONZERO_LUT = [0] + [255] * 255
+
+def _merge_rects(rects, W, H):
+    """Clips boxes to the frame and merges overlapping ones, so no pixel is composited twice."""
+    boxes = []
+    for (x0, y0, x1, y1) in rects:
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+        if x1 > x0 and y1 > y0:
+            boxes.append([x0, y0, x1, y1])
+    merged = True
+    while merged:
+        merged = False
+        out = []
+        while boxes:
+            b = boxes.pop()
+            i = 0
+            while i < len(boxes):
+                o = boxes[i]
+                if b[0] < o[2] and o[0] < b[2] and b[1] < o[3] and o[1] < b[3]:
+                    b = [min(b[0], o[0]), min(b[1], o[1]), max(b[2], o[2]), max(b[3], o[3])]
+                    boxes.pop(i)
+                    merged = True
+                else:
+                    i += 1
+            out.append(b)
+        boxes = out
+    return [tuple(b) for b in boxes]
+
+
+def _rotate_content(img, angle, resample):
+    """Same as img.rotate(angle, resample) about the centre, but only the non-transparent box
+    is rotated (the rest of a mostly empty overlay frame stays transparent anyway)."""
+    bb = img.getbbox(alpha_only=True)
+    if bb is None:
+        return img
+    W, H = img.size
+    x0, y0 = max(0, bb[0] - 2), max(0, bb[1] - 2)
+    x1, y1 = min(W, bb[2] + 2), min(H, bb[3] + 2)
+    if (x1 - x0) * (y1 - y0) >= W * H * 0.8:
+        return img.rotate(angle, resample=resample)
+    part = img.crop((x0, y0, x1, y1)).rotate(angle, resample=resample, expand=True)
+    cx, cy = W / 2.0, H / 2.0
+    bx, by = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    th = math.radians(angle)
+    # PIL rotates counter-clockwise on screen (y grows downward).
+    rx = cx + (bx - cx) * math.cos(th) + (by - cy) * math.sin(th)
+    ry = cy - (bx - cx) * math.sin(th) + (by - cy) * math.cos(th)
+    out = Image.new(img.mode, (W, H), (0, 0, 0, 0))
+    out.paste(part, (int(round(rx - part.width / 2.0)), int(round(ry - part.height / 2.0))))
+    return out
+
+
+def _glow_under(glow_layer, img, radius):
+    """Same look as alpha_composite(glow_layer blurred by `radius`, img), but only around the glow,
+    with the soft halo blurred at half resolution (a full-screen blur cost ~37 ms a frame)."""
+    bb = glow_layer.getbbox(alpha_only=True)
+    if bb is None:
+        return img
+    W, H = img.size
+    m = int(radius * 3) + 4
+    x0, y0 = max(0, bb[0] - m), max(0, bb[1] - m)
+    x1, y1 = min(W, bb[2] + m), min(H, bb[3] + m)
+    g = glow_layer.crop((x0, y0, x1, y1))
+    if radius >= 6 and g.width >= 8 and g.height >= 8:
+        gw, gh = g.size
+        g = g.reduce(2).filter(ImageFilter.GaussianBlur(radius / 2.0)).resize((gw, gh), Image.Resampling.BILINEAR)
+    else:
+        g = g.filter(ImageFilter.GaussianBlur(radius))
+    img.paste(Image.alpha_composite(g, img.crop((x0, y0, x1, y1))), (x0, y0))
+    return img
+
+
 class LyricsFetcher:
     """Multi-provider LRC lyrics fetcher (LRCLIB primary + NetEase fallback) with legacy cache migration."""
 
@@ -1666,12 +1740,10 @@ class SyncedLyricsOverlay:
         self._geom_dirty = False
         self.parallax_enabled = False
         self.parallax_depth = 0.35
+        self.chromatic_beat_flash = False
+        self.overlay_opacity = 1.0
         self._parallax_x = 0.0
         self._parallax_y = 0.0
-        self._bloom_motion = {
-            "speed": 1.0, "amplitude": 86.0, "frequency": 5.2,
-            "zoom": 1.0, "blur": 1.0, "settle": 0.16,
-        }
 
         self._dirty_style = False
         self._dirty_font = True
@@ -1695,6 +1767,142 @@ class SyncedLyricsOverlay:
         self._prev_dirty_rect = None
 
         self.reload_from_config()
+
+    def _bloom(self) -> BloomScene:
+        scene = getattr(self, "_bloom_scene", None)
+        if scene is None:
+            def _fallback(size_px, text):
+                try:
+                    from PIL import ImageFont as _IF
+                    base = scene._font(size_px)
+                    need = {ch for ch in text if ord(ch) >= 128 and not ch.isspace()}
+                    if all(self._font_has_char(base, ch) for ch in need):
+                        return None
+                    return self._safe_font(self._get_font("bold", size_px), text)
+                except Exception:
+                    return None
+            scene = BloomScene(emoji_font_path=(getattr(self, "_font_paths", {}) or {}).get("emoji", ""),
+                               fallback_font=_fallback, log=self.fetcher._log)
+            self._bloom_scene = scene
+        return scene
+
+    def _upload_frame(self, surf, frame):
+        """Pushes only the frame's content box into the window memory (last frame's box is
+        cleared first, so nothing stale survives). Converting every pixel of a mostly-empty
+        1920x1080 frame cost ~17 ms a frame on its own."""
+        W, H = frame.size
+        hint = getattr(self, "_frame_hint", None)
+        self._frame_hint = None
+        tiles = getattr(self, "_frame_tiles", None)
+        self._frame_tiles = None
+        if tiles is not None and tiles[0] == id(frame) and frame.mode == "RGBA" and hint is None:
+            self._opaque_state = None
+            self._upload_tiles(surf, frame, occ=self._tiles_from_geometry(W, H, tiles[1], tiles[2]))
+            return
+        if hint is not None and hint[0] == id(frame):
+            # Opaque full-screen scene over a static background: only the lyric block changes,
+            # so push that block plus last frame's block (the rest of the window is unchanged).
+            _fid, rect, bg_id = hint
+            st = getattr(self, "_opaque_state", None)
+            if st is not None and st[0] == bg_id and st[1] == (W, H):
+                pr = st[2]
+                u = (max(0, min(rect[0], pr[0])), max(0, min(rect[1], pr[1])),
+                     min(W, max(rect[2], pr[2])), min(H, max(rect[3], pr[3])))
+                if u[2] > u[0] and u[3] > u[1]:
+                    surf.upload_rect_rgba(frame.crop(u), u)
+            else:
+                surf.upload_pil_rgba(frame)
+            self._opaque_state = (bg_id, (W, H), rect)
+            self._prev_dirty_rect = (0, 0, W, H)
+            self._tile_occ = None
+            return
+        self._opaque_state = None
+        prev = self._prev_dirty_rect
+        if hint is None and getattr(self, "_tile_occ", None) is not None and prev != (0, 0, W, H):
+            self._tile_occ = None
+        bb = frame.getbbox(alpha_only=True) if frame.mode == "RGBA" else (0, 0, W, H)
+        if bb is None:
+            if prev:
+                surf.upload_rect_rgba(None, None, prev_rect=prev)
+            self._prev_dirty_rect = None
+            return
+        x0, y0 = max(0, bb[0] - 2), max(0, bb[1] - 2)
+        x1, y1 = min(W, bb[2] + 2), min(H, bb[3] + 2)
+        if (x1 - x0) * (y1 - y0) >= W * H * 0.30 and frame.mode == "RGBA":
+            self._upload_tiles(surf, frame)
+            return
+        self._tile_occ = None
+        surf.upload_rect_rgba(frame.crop((x0, y0, x1, y1)), (x0, y0, x1, y1), prev_rect=prev)
+        self._prev_dirty_rect = (x0, y0, x1, y1)
+
+    _TILE = 96
+
+    def _tiles_from_geometry(self, W, H, rects, lines):
+        T = self._TILE
+        cols, rows = (W + T - 1) // T, (H + T - 1) // T
+        occ = bytearray(cols * rows)
+
+        def mark(x0, y0, x1, y1):
+            c0, c1 = max(0, int(x0) // T), min(cols - 1, int(x1) // T)
+            r0, r1 = max(0, int(y0) // T), min(rows - 1, int(y1) // T)
+            for r in range(r0, r1 + 1):
+                base = r * cols
+                for c in range(c0, c1 + 1):
+                    occ[base + c] = 1
+
+        for (x0, y0, x1, y1) in rects:
+            if x1 > 0 and y1 > 0 and x0 < W and y0 < H:
+                mark(x0, y0, x1, y1)
+        # Widest beam stroke is 11 px plus the shooting-star head; samples every 24 px, so the
+        # margin also covers a diagonal crossing a tile corner between two samples.
+        hw = 9 + 13
+        for (xa, ya, xb, yb) in lines:
+            n = max(1, int(math.hypot(xb - xa, yb - ya) // 24) + 1)
+            for k in range(n + 1):
+                u = k / n
+                x, y = xa + (xb - xa) * u, ya + (yb - ya) * u
+                mark(x - hw, y - hw, x + hw, y + hw)
+        return bytes(occ)
+
+    def _upload_tiles(self, surf, frame, occ=None):
+        """Pushes only the 96px tiles that hold pixels this frame (and clears the ones that held
+        pixels last frame). Scattered full-screen styles like Constellation cover a big box but
+        only a fraction of its area, and converting pixels is the expensive part."""
+        W, H = frame.size
+        T = self._TILE
+        cols, rows = (W + T - 1) // T, (H + T - 1) // T
+        # Pad the alpha plane to whole tiles (crop past the edge pads with zeros), then one value
+        # per tile: non-zero means the tile holds something.
+        # Threshold before each averaging step so a single faint pixel (a tiny star) still marks
+        # its tile: 8x8 blocks first, then 12x12 blocks of those (96 = 8 * 12).
+        if occ is None:
+            lit = _NONZERO_LUT
+            occ = (frame.getchannel("A").crop((0, 0, cols * T, rows * T)).point(lit).reduce(8)
+                   .point(lit).reduce(T // 8).tobytes())
+        prev = getattr(self, "_tile_occ", None)
+        if prev is None or len(prev) != len(occ):
+            if self._prev_dirty_rect:
+                surf.upload_rect_rgba(None, None, prev_rect=self._prev_dirty_rect)
+            prev = bytes(len(occ))
+        for r in range(rows):
+            y0, y1 = r * T, min(H, (r + 1) * T)
+            run_kind, run_start = None, 0
+            for c in range(cols + 1):
+                if c < cols:
+                    i = r * cols + c
+                    kind = "push" if occ[i] else ("clear" if prev[i] else None)
+                else:
+                    kind = None
+                if kind != run_kind:
+                    if run_kind is not None:
+                        x0, x1 = run_start * T, min(W, c * T)
+                        if run_kind == "push":
+                            surf.upload_rect_rgba(frame.crop((x0, y0, x1, y1)), (x0, y0, x1, y1))
+                        else:
+                            surf.upload_rect_rgba(None, None, prev_rect=(x0, y0, x1, y1))
+                    run_kind, run_start = kind, c
+        self._tile_occ = occ
+        self._prev_dirty_rect = (0, 0, W, H)
 
     def _is_fullscreen_style(self, style_name: str) -> bool:
         return style_name in ("Constellation", "Bloom", "Karaoke") or (
@@ -2702,6 +2910,8 @@ class SyncedLyricsOverlay:
                         surf.dispose()
                         surf = LayeredSurface(nw, nh)
                         surf.clear_surface()
+                        self._opaque_state = None
+                        self._tile_occ = None
                         self._full_canvas = None
                         self._prev_dirty_rect = None
                         last_render_sig = None
@@ -2836,10 +3046,25 @@ class SyncedLyricsOverlay:
                         # the layered-window DIB as the lyric region changes shape. The full
                         # frame is already transparent outside the current composition, so
                         # replace the DIB contents atomically for this style.
-                        surf.upload_pil_rgba(sub_img)
+                        self._upload_frame(surf, sub_img)
                         last_presented = (sub_img, 0, 0)
-                        self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
+                    elif (IS_WIN and style == "Bloom" and curr_is_fs and xfade_from is None
+                          and status != "Idle" and title and title not in _NO_MEDIA_TITLES
+                          and getattr(self.backdrop_engine, "backdrop_style", "") != "Lyrics Cutout"
+                          and surf.pixel_buffer() is not None):
+                        # Bloom draws straight into the window's pixels; settled frames may skip the push.
+                        buf = surf.pixel_buffer()
+                        drew = self._bloom().present(
+                            buf, self.OVERLAY_W, self.OVERLAY_H, flat_snap if lyrics_snap else [],
+                            eff_pos, anim_t, title, artist, album_art, eff_acc, eff_sec, self.font_scale)
+                        self._bloom_view_ref = self._bloom().dib_views(buf, self.OVERLAY_W, self.OVERLAY_H)[0]
+                        last_presented = ("bloom", 0, 0)
+                        self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
+                        self._opaque_state = None
+                        self._tile_occ = None
+                        if drew:
+                            surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
                     elif xfade_from is None and (not curr_is_fs) and ct and style in ("Fisheye", "Fisheye Visual") and lyrics_snap and idx >= 0 and flat_snap and not in_interlude:
                         w_u_f = 0.0
                         w_list = lyrics_snap[idx].get("words", [])
@@ -2858,6 +3083,8 @@ class SyncedLyricsOverlay:
                         )
                         drect = (ox, oy, ox + warped.width, oy + warped.height)
                         surf.upload_rect_rgba(warped, drect, prev_rect=self._prev_dirty_rect)
+                        self._opaque_state = None
+                        self._tile_occ = None
                         last_presented = (warped, ox, oy)
                         self._prev_dirty_rect = drect
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
@@ -2876,9 +3103,8 @@ class SyncedLyricsOverlay:
                         )
                         if xfade_from is not None:
                             frame = self._crossfade_frames(xfade_from, frame, xfade_u)
-                        surf.upload_pil_rgba(frame)
+                        self._upload_frame(surf, frame)
                         last_presented = (frame, 0, 0)
-                        self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
 
                 now_end = time.perf_counter()
@@ -3563,6 +3789,10 @@ class SyncedLyricsOverlay:
         """Rebuilds the last presented frame as a full overlay-sized image (dirty-rect paths included)."""
         src, ox, oy = parts
         W, H = self.OVERLAY_W, self.OVERLAY_H
+        if isinstance(src, str) and src == "bloom":
+            view = getattr(self, "_bloom_view_ref", None)
+            snap = self._bloom().snapshot_from_view(view) if view is not None else None
+            return snap if (snap is not None and snap.size == (W, H)) else None
         if src is None:
             return None
         if src.size == (W, H) and ox == 0 and oy == 0:
@@ -3743,9 +3973,7 @@ class SyncedLyricsOverlay:
         style="Fisheye Visual", album_art=None
     ):
         """Sleek Apple-Music-style animated loading dots or iOS Lock Screen + typing bubble for Native Design."""
-        if style == "Bloom":
-            img.alpha_composite(self._stage_background(img.width, img.height, accent, sec, "Bloom", album_art))
-        elif style == "Karaoke":
+        if style == "Karaoke":
             img.alpha_composite(self._stage_background(img.width, img.height, accent, sec, "Karaoke", album_art))
         elif style == "Lyrics Cutout":
             img.paste((5, 7, 13, 162), (0, 0, img.width, img.height))
@@ -4286,8 +4514,21 @@ class SyncedLyricsOverlay:
             self._draw_text_shadow(ld, whisper_x, whisper_y, next_text[:48], f_next,
                                    (215, 220, 235, 128), shadow_alpha=140, canvas_img=line_canvas)
 
-        glow_full = glow_q.filter(ImageFilter.GaussianBlur(radius=4.0)).resize((LW, LH), Image.Resampling.BILINEAR)
-        lens_combined = Image.alpha_composite(glow_full, line_canvas)
+        # Blur and upscale only the part of the quarter-size glow that holds anything; the rest of
+        # the lens is transparent either way (the full-lens version cost several ms a frame).
+        lens_combined = line_canvas
+        gbb = glow_q.getbbox(alpha_only=True)
+        if gbb is not None:
+            sx, sy = LW / glow_q.width, LH / glow_q.height
+            gm = 14
+            qx0, qy0 = max(0, gbb[0] - gm), max(0, gbb[1] - gm)
+            qx1, qy1 = min(glow_q.width, gbb[2] + gm), min(glow_q.height, gbb[3] + gm)
+            fx0, fy0 = int(round(qx0 * sx)), int(round(qy0 * sy))
+            fx1, fy1 = min(LW, int(round(qx1 * sx))), min(LH, int(round(qy1 * sy)))
+            if fx1 > fx0 and fy1 > fy0:
+                g_patch = glow_q.crop((qx0, qy0, qx1, qy1)).filter(ImageFilter.GaussianBlur(radius=4.0))
+                g_patch = g_patch.resize((fx1 - fx0, fy1 - fy0), Image.Resampling.BILINEAR)
+                line_canvas.paste(Image.alpha_composite(g_patch, line_canvas.crop((fx0, fy0, fx1, fy1))), (fx0, fy0))
 
         if dx_in != 0:
             shifted = Image.new("RGBA", (LW, LH), (0, 0, 0, 0))
@@ -4300,14 +4541,40 @@ class SyncedLyricsOverlay:
             lens_combined.putalpha(a_orig.point(lambda p: int(p * alpha_fade)))
 
         if abs(steady_tilt) > 0.2:
-            lens_combined = lens_combined.rotate(steady_tilt, resample=Image.Resampling.BILINEAR)
+            lens_combined = _rotate_content(lens_combined, steady_tilt, Image.Resampling.BILINEAR)
 
         mesh = self._get_warp_mesh(LW, LH, warp_base_k, zoom_base=0.78)
-        warped = lens_combined.transform((LW, LH), Image.Transform.MESH, mesh, resample=Image.Resampling.BILINEAR)
-
+        # Warp only the mesh cells whose source area holds lyric pixels; empty cells would come
+        # out transparent anyway.
         ox = (W - LW) // 2
         oy = (H - LH) // 2
-        return warped, ox, oy
+        cbb = lens_combined.getbbox(alpha_only=True)
+        if cbb is None:
+            return Image.new("RGBA", (2, 2), (0, 0, 0, 0)), ox, oy
+        bx0, by0, bx1, by1 = cbb[0] - 3, cbb[1] - 3, cbb[2] + 3, cbb[3] + 3
+        live = []
+        for box, quad in mesh:
+            qxs, qys = quad[0::2], quad[1::2]
+            if max(qxs) >= bx0 and min(qxs) <= bx1 and max(qys) >= by0 and min(qys) <= by1:
+                live.append((box, quad))
+        if not live:
+            return Image.new("RGBA", (2, 2), (0, 0, 0, 0)), ox, oy
+        # Warp a crop around the lyric pixels into just the output cells that can receive them
+        # (PIL converts the whole source and output to premultiplied form around a transform).
+        o_x0 = min(b[0] for b, _q in live); o_y0 = min(b[1] for b, _q in live)
+        o_x1 = max(b[2] for b, _q in live); o_y1 = max(b[3] for b, _q in live)
+        s_x0 = max(0, int(math.floor(min(min(q[0::2]) for _b, q in live))) - 2)
+        s_y0 = max(0, int(math.floor(min(min(q[1::2]) for _b, q in live))) - 2)
+        s_x1 = min(LW, int(math.ceil(max(max(q[0::2]) for _b, q in live))) + 2)
+        s_y1 = min(LH, int(math.ceil(max(max(q[1::2]) for _b, q in live))) + 2)
+        src = lens_combined.crop((s_x0, s_y0, s_x1, s_y1))
+        shifted = []
+        for (b0, b1, b2, b3), q in live:
+            shifted.append(((b0 - o_x0, b1 - o_y0, b2 - o_x0, b3 - o_y0),
+                            tuple((v - s_x0) if (i % 2 == 0) else (v - s_y0) for i, v in enumerate(q))))
+        warped = src.transform((o_x1 - o_x0, o_y1 - o_y0), Image.Transform.MESH, shifted,
+                               resample=Image.Resampling.BILINEAR)
+        return warped, ox + o_x0, oy + o_y0
 
     def _ensure_full_canvases(self, W, H):
         if self._full_canvas is None or self._full_canvas.size != (W, H):
@@ -4329,8 +4596,13 @@ class SyncedLyricsOverlay:
         s = self.font_scale
 
         # These layers hold blurred word masks; clearing them prevents stale glow from
-        # surviving when the next frame moves the lyric over a shooting-star beam.
-        im.paste((0, 0, 0, 0), (0, 0, W, H))
+        # surviving when the next frame moves the lyric over a shooting-star beam. Only last
+        # frame's box can hold anything, so only it is cleared (a full clear cost ~3 ms).
+        prev_box = getattr(self, "_const_prev_box", None)
+        if prev_box is None or getattr(self, "_const_prev_size", None) != (W, H):
+            im.paste((0, 0, 0, 0), (0, 0, W, H))
+        else:
+            im.paste((0, 0, 0, 0), prev_box)
         gl.paste((0, 0, 0, 0), (0, 0, W // 4, H // 4))
 
         gi_safe = max(0, g_idx if g_idx >= 0 else 0)
@@ -4386,6 +4658,11 @@ class SyncedLyricsOverlay:
         if (x1 - x0) > W * 0.52:
             x0, x1 = 0, W
 
+        # Everything drawn below is also noted as boxes / thick segments, so the uploader can
+        # tell which tiles of the window hold pixels without scanning the whole frame.
+        occ_rects = []
+        occ_lines = []
+
         # --- Layer 1: Layered ambient starfield ---
         tier_radii = (1.0, 1.9, 2.8)
         tier_base_alpha = (85, 110, 130)
@@ -4397,6 +4674,7 @@ class SyncedLyricsOverlay:
                 sr = tier_radii[ti]
                 sa = int(tier_base_alpha[ti] * tw)
                 d.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=(230, 237, 255, sa))
+                occ_rects.append((int(sx) - 5, int(sy) - 5, int(sx) + 6, int(sy) + 6))
 
         # --- Layer 2: Shooting-star lines connect STAR NODES cleanly below each word ---
         def _draw_gradient_line(draw_obj, xa, ya, xb, yb, col_rgba, widths=(5, 3, 1)):
@@ -4407,6 +4685,7 @@ class SyncedLyricsOverlay:
         for i in range(len(pts) - 1):
             x_a, y_a = pts[i][0], pts[i][1] + star_dy
             x_b, y_b = pts[i + 1][0], pts[i + 1][1] + star_dy
+            occ_lines.append((x_a, y_a, x_b, y_b))
             if rel_active >= 0 and i < rel_active - 1:
                 _draw_gradient_line(d, x_a, y_a, x_b, y_b, (*accent, 165), widths=(5, 2, 1))
                 gd.line([(x_a // 4, y_a // 4), (x_b // 4, y_b // 4)], fill=(*accent, 125), width=2)
@@ -4431,6 +4710,8 @@ class SyncedLyricsOverlay:
             display_word = _strip_brackets(wobj["word"])
             sy_star = py + star_dy
             wy_txt = py + word_dy
+            spark_r = 96 if is_act else 26
+            occ_rects.append((px - spark_r, sy_star - spark_r, px + spark_r + 1, sy_star + spark_r + 1))
             if is_act:
                 sz = int((32 + 20 * trans_u) * s)
                 alpha = int(185 + 70 * trans_u)
@@ -4483,18 +4764,35 @@ class SyncedLyricsOverlay:
                     ).resize((gx1 - gx0, gy1 - gy0), Image.Resampling.BILINEAR)
                     bg_patch = im.crop((gx0, gy0, gx1, gy1))
                     im.paste(Image.alpha_composite(bg_patch, g_patch), (gx0, gy0))
+                    occ_rects.append((gx0, gy0, gx1, gy1))
 
         # --- Layer 4: Clean separated word typography (zero black offset drop-shadow over beams!) ---
         done_tint = _lerp_color(text_col, accent, 0.38)
-        tw_dirty, th_dirty = max(1, x1 - x0), max(1, y1 - y0)
-        txt_layer = Image.new("RGBA", (tw_dirty, th_dirty), (0, 0, 0, 0))
-        td = ImageDraw.Draw(txt_layer)
+        # Words go on one persistent full-size layer; only their own boxes are cleared and
+        # composited (a full-screen layer composite cost ~15 ms a frame for a few words).
+        txt_layer = getattr(self, "_const_txt", None)
+        if txt_layer is None or txt_layer.size != (W, H):
+            txt_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            self._const_txt = txt_layer
+            self._const_txt_draw = ImageDraw.Draw(txt_layer)
+            self._const_txt_prev = []
+        td = self._const_txt_draw
+        for r in getattr(self, "_const_txt_prev", []):
+            txt_layer.paste((0, 0, 0, 0), r)
+        word_rects = []
+
+        def _approx_rect(cx, cy, txt, font):
+            ox_r, oy_r, tw_r, th_r, _sh, _fu = self._text_box(td, txt, font)
+            pad = 8 + int(getattr(font, "size", 24) * 0.25)
+            return (int(cx - tw_r * 0.5) - pad, int(cy - th_r * 0.5) - pad,
+                    int(cx + tw_r * 0.5) + pad, int(cy + th_r * 0.5) + pad)
+
         for i, (px, py, wobj) in enumerate(pts):
             is_act = (i == rel_active)
             is_done = (rel_active >= 0 and i < rel_active)
             display_word = _strip_brackets(wobj["word"])
-            lx = px - x0
-            ly = (py + word_dy) - y0
+            lx = px
+            ly = py + word_dy
 
             if is_act:
                 sz = int((32 + 20 * trans_u) * s)
@@ -4516,7 +4814,9 @@ class SyncedLyricsOverlay:
                     combined_p = base_p.copy()
                     if split_x > 0:
                         combined_p.alpha_composite(lit_p.crop((0, 0, split_x, ph_c)), (0, 0))
-                    self._composite_clamped(txt_layer, combined_p, int(lx - ww_t * 0.5 - 4), int(ly - wh_t * 0.5 - 4))
+                    cpx, cpy = int(lx - ww_t * 0.5 - 4), int(ly - wh_t * 0.5 - 4)
+                    self._composite_clamped(txt_layer, combined_p, cpx, cpy)
+                    word_rects.append((cpx, cpy, cpx + pw_c, cpy + ph_c))
             elif is_done:
                 is_prev = (i == rel_active - 1)
                 sz = int((46 - 18 * trans_u) * s) if is_prev else int(26 * s)
@@ -4524,14 +4824,23 @@ class SyncedLyricsOverlay:
                 col_rgb = _lerp_color((255, 250, 224), done_tint, trans_u if is_prev else 1.0)
                 f_w = self._get_font("bold", sz)
                 self._draw_word_with_opt_icon(txt_layer, td, lx, ly, display_word, f_w, (*col_rgb, alpha), shadow_a=0)
+                word_rects.append(_approx_rect(lx, ly, display_word, f_w))
             else:
                 is_next = (rel_active >= 0 and i == rel_active + 1)
                 pulse = (0.5 + 0.5 * math.sin(anim_t * 3.2)) if is_next else 0.0
                 alpha = int(155 + 32 * pulse)
                 f_w = self._get_font("reg", int((26 if is_next else 24) * s))
                 self._draw_word_with_opt_icon(txt_layer, td, lx, ly, display_word, f_w, (218, 226, 244, alpha), shadow_a=0)
+                word_rects.append(_approx_rect(lx, ly, display_word, f_w))
 
-        im.alpha_composite(txt_layer, (x0, y0))
+        merged = _merge_rects(word_rects, W, H)
+        for (rx0, ry0, rx1, ry1) in merged:
+            im.alpha_composite(txt_layer, (rx0, ry0), (rx0, ry0, rx1, ry1))
+        self._const_txt_prev = merged
+        occ_rects.extend(merged)
+        self._frame_tiles = (id(im), occ_rects, occ_lines)
+        self._const_prev_box = (x0, y0, x1, y1)
+        self._const_prev_size = (W, H)
         # Return the complete transparent frame. The Constellation layered window uses
         # translucent beam and glow pixels, so partial DIB updates can preserve stale
         # alpha/color values where moving lyrics cross a shooting-star line.
@@ -4539,15 +4848,10 @@ class SyncedLyricsOverlay:
 
     # ---------------------------------------------------------------- BLOOM / KARAOKE
     def _stage_background(self, W: int, H: int, accent, sec, kind: str, album_art=None):
-        art_key = id(album_art) if kind in ("Karaoke", "Bloom") and isinstance(album_art, Image.Image) else None
+        art_key = id(album_art) if kind == "Karaoke" and isinstance(album_art, Image.Image) else None
         key = (W, H, accent, sec, kind, art_key)
         if getattr(self, "_stage_bg_key", None) == key and getattr(self, "_stage_bg", None) is not None:
             return self._stage_bg
-        if kind == "Bloom":
-            bg = self._bloom_stage(W, H, accent, sec, album_art)
-            self._stage_bg = bg
-            self._stage_bg_key = key
-            return bg
         if kind == "Karaoke" and isinstance(album_art, Image.Image):
             bg = ImageOps.fit(album_art.convert("RGB"), (W, H), method=Image.Resampling.LANCZOS)
             bg = bg.filter(ImageFilter.GaussianBlur(radius=max(16, int(min(W, H) * 0.045))))
@@ -4593,332 +4897,6 @@ class SyncedLyricsOverlay:
         self._stage_bg_key = key
         return bg
 
-    def _bloom_stage(self, W: int, H: int, accent, sec, album_art=None):
-        """Vivid album-colour stage: hot glow at the top, saturated mid tones, deep indigo floor."""
-        import colorsys
-
-        def vivid(col, sat=0.95, val=1.0):
-            h, s_, v = colorsys.rgb_to_hsv(*(c / 255.0 for c in col[:3]))
-            s_ = max(s_, sat) if s_ > 0.08 else s_
-            v = max(v, val)
-            return tuple(int(c * 255) for c in colorsys.hsv_to_rgb(h, min(1.0, s_), min(1.0, v)))
-
-        acc = vivid(accent)
-        sec_v = vivid(sec if sec else accent, 0.85, 0.85)
-        warm = _lerp_color(acc, (255, 150, 40), 0.55)
-        hot = _lerp_color(acc, (255, 40, 90), 0.45)
-        cool = _lerp_color(sec_v, (70, 40, 235), 0.55)
-        deep = _lerp_color(cool, (14, 8, 40), 0.55)
-
-        if isinstance(album_art, Image.Image):
-            art = ImageOps.fit(album_art.convert("RGB"), (W, H), method=Image.Resampling.LANCZOS)
-            art = art.filter(ImageFilter.GaussianBlur(radius=max(22, int(min(W, H) * 0.06))))
-            art = ImageEnhance.Color(art).enhance(1.75)
-            art = ImageEnhance.Contrast(art).enhance(1.12)
-            bg = art.convert("RGBA")
-            wash_a = 150
-        else:
-            bg = Image.new("RGBA", (W, H), (*deep, 255))
-            wash_a = 255
-
-        wash = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        wd = ImageDraw.Draw(wash)
-        lobes = (
-            (0.50, 1.05, 0.70, (*cool, wash_a)),
-            (0.02, 0.45, 0.42, (*hot, int(wash_a * 0.92))),
-            (0.98, 0.40, 0.42, (*hot, int(wash_a * 0.85))),
-            (0.50, -0.08, 0.46, (*warm, min(255, int(wash_a * 1.05)))),
-            (0.50, 0.02, 0.20, (*_lerp_color(warm, (255, 225, 140), 0.45), min(255, int(wash_a * 0.9)))),
-        )
-        for fx, fy, fr, col in lobes:
-            rx, ry = int(W * fr), int(H * fr * 0.95)
-            lx, ly = int(W * fx), int(H * fy)
-            wd.ellipse([lx - rx, ly - ry, lx + rx, ly + ry], fill=col)
-        wash = wash.filter(ImageFilter.GaussianBlur(radius=max(18, int(min(W, H) * 0.11))))
-        bg = Image.alpha_composite(bg, wash)
-
-        # Soft dark pocket behind the lyric so white type keeps its punch, and a dim floor.
-        shade = Image.new("L", (W, H), 0)
-        sd = ImageDraw.Draw(shade)
-        sd.ellipse([W * 0.18, H * 0.36, W * 0.82, H * 0.92], fill=78)
-        sd.rectangle([0, int(H * 0.90), W, H], fill=120)
-        shade = shade.filter(ImageFilter.GaussianBlur(radius=max(20, int(min(W, H) * 0.12))))
-        bg = Image.composite(Image.new("RGBA", (W, H), (*deep, 255)), bg, shade)
-        bg.putalpha(255)
-        return bg
-
-    def _bloom_cache_key(self, W: int, H: int, accent, active_txt: str, size: int, ctx_rows):
-        return (W, H, tuple(accent), active_txt, int(size), tuple(ctx_rows), round(self.font_scale, 3))
-
-    def _bloom_word_spec(self, words, w_idx: int, W: int):
-        """Active word, fitted bold size and the last few sung words of the line (oldest first)."""
-        s = self.font_scale
-        active_txt = words[w_idx]["word"]
-        ctx = tuple(w["word"] for w in words[max(0, w_idx - 3):w_idx])
-
-        scratch = ImageDraw.Draw(Image.new("RGBA", (2, 2)))
-        size = int(330 * s)  # Bloom was designed around a screen-filling word
-        maxw = int(W * 0.82)
-        while size > 30:
-            if self._measure_text(scratch, active_txt, self._get_font("bold", size))[0] <= maxw:
-                break
-            size -= 6
-        return active_txt, size, ctx
-
-    def _bloom_store(self, key, assets):
-        cache = getattr(self, "_bloom_cache", None)
-        if cache is None:
-            cache = {}
-            self._bloom_cache = cache
-        if len(cache) > 24:
-            cache.clear()
-        cache[key] = assets
-
-    # Size, alpha and horizontal stagger of the stacked context words, nearest first.
-    _BLOOM_CTX = ((0.30, 236, -0.10), (0.21, 170, 0.14), (0.16, 115, 0.02))
-
-    def _bloom_build_gen(self, W: int, H: int, accent, active_txt: str, size: int, ctx_rows, s: float):
-        """Bakes Bloom's stacked context words, glowing hero patch and zoom streak, yielding between steps.
-
-        A caller either drains it in one go (cache miss on the word being sung) or advances it
-        with a small time budget on every frame while the previous word still plays, so the frame
-        that starts a new word already finds its assets cached.
-        """
-        scratch = ImageDraw.Draw(Image.new("RGBA", (2, 2)))
-        glow_col = _lerp_color(accent, (255, 255, 255), 0.55)
-
-        # ---- context ladder: previous words, one per line, shrinking and fading upward
-        pieces = []
-        y = 0
-        for i, txt in enumerate(reversed(ctx_rows)):
-            if i >= len(self._BLOOM_CTX):
-                break
-            k_sz, a, k_dx = self._BLOOM_CTX[i]
-            f = self._safe_font(self._get_font("bold", max(11, int(size * k_sz))), txt)
-            tw, th = self._measure_text(scratch, txt, f)
-            # _measure_text is the ink height; the drawn glyph sits ~a quarter of the
-            # font size lower, so the first row also clears that bearing plus a gap.
-            y -= int(th * 1.05) + (int(size * 0.16) if i == 0 else 0)
-            pieces.append((txt, f, int(tw), int(th), int(size * k_dx), y, a))
-        if pieces:
-            m = int(size * 0.18) + 10
-            min_x = min(dx - tw // 2 for _, _, tw, _, dx, _, _ in pieces) - m
-            max_x = max(dx + tw - tw // 2 for _, _, tw, _, dx, _, _ in pieces) + m
-            min_y = min(py for *_, py, _ in pieces) - m
-            max_y = m
-            ctx_layer = Image.new("RGBA", (max(2, max_x - min_x), max(2, max_y - min_y)), (0, 0, 0, 0))
-            cd = ImageDraw.Draw(ctx_layer)
-            for txt, f, tw, th, dx, py, a in pieces:
-                self._stamp_text(ctx_layer, cd, dx - tw // 2 - min_x, py - min_y, txt, f,
-                                 (240, 238, 252, a), shadow_alpha=0)
-            halo = ctx_layer.filter(ImageFilter.GaussianBlur(radius=max(3, int(size * 0.05))))
-            ctx_layer = Image.alpha_composite(_scale_alpha(halo, 0.85), ctx_layer)
-            # Offset of the layer's top-left from (hero centre x, hero glyph top y).
-            ctx_off = (min_x, min_y)
-        else:
-            ctx_layer, ctx_off = None, (0, 0)
-        yield
-
-        # ---- hero word
-        f_act = self._get_font("bold", int(size))
-        ox, oy, tw, th, is_sh, f_use = self._text_box(scratch, active_txt, f_act)
-        pad = int(size * 0.62) + 24
-        pw, ph = max(2, int(tw + pad * 2)), max(2, int(th + pad * 2))
-        patch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-        pd = ImageDraw.Draw(patch)
-        self._stamp_text(patch, pd, pad - (0 if is_sh else ox), pad - (0 if is_sh else oy),
-                         active_txt, f_use, (255, 255, 255, 255), shadow_alpha=0)
-        yield
-
-        # Bloom halo: tight white core plus a wide tinted haze, baked as one image.
-        alpha = patch.getchannel("A")
-        tint = Image.new("RGBA", patch.size, (*glow_col, 255))
-        tint.putalpha(alpha)
-        tight = _scale_alpha(patch.filter(ImageFilter.GaussianBlur(radius=max(3, int(size * 0.07)))), 0.70)
-        yield
-        wide = _scale_alpha(tint.filter(ImageFilter.GaussianBlur(radius=max(8, int(size * 0.24)))), 0.62)
-        glow = Image.alpha_composite(wide, tight)
-        yield
-
-        # ---- zoom streak: ghosts trailing below the word, widening and blurring with distance,
-        # like the word has just shot up out of the screen toward the viewer.
-        streak_len = int(size * 2.1)
-        sw = int(pw * 1.30)
-        streak = Image.new("RGBA", (sw, ph + streak_len), (0, 0, 0, 0))
-        soft = {r: patch.filter(ImageFilter.GaussianBlur(radius=r)) for r in (2, 5)}
-        yield
-        soft[10] = patch.filter(ImageFilter.GaussianBlur(radius=10))
-        yield
-        n = 26
-        for g in range(n, 0, -1):
-            frac = g / n
-            dy = int(streak_len * (frac ** 1.25))
-            src = soft[2] if frac < 0.2 else (soft[5] if frac < 0.5 else soft[10])
-            gw = int(pw * (1.0 + 0.30 * frac))
-            gh = int(ph * (1.0 + 0.55 * frac))
-            ghost = src.resize((gw, gh), Image.Resampling.BILINEAR)
-            a_g = 0.26 * ((1.0 - frac) ** 1.15) + 0.025
-            streak.alpha_composite(_scale_alpha(ghost, a_g), (max(0, (sw - gw) // 2), max(0, dy - (gh - ph) // 2)))
-            if g % 5 == 0:
-                yield
-        streak = streak.filter(ImageFilter.BoxBlur(2))
-
-        return (ctx_layer, ctx_off, patch, glow, streak, pw, ph, pad, th)
-
-    def _bloom_assets(self, W: int, H: int, accent, active_txt: str, size: int, ctx_rows, s: float):
-        """Cached hero patch, glow, streak and context ladder for Bloom (rebuilt per word only)."""
-        key = self._bloom_cache_key(W, H, accent, active_txt, size, ctx_rows)
-        cache = getattr(self, "_bloom_cache", None)
-        hit = cache.get(key) if cache is not None else None
-        if hit is not None:
-            return hit
-        job = getattr(self, "_bloom_job", None)
-        if job is not None and job.get("key") == key:
-            # A prefetch for this word is part-way through: finish that instead of baking twice.
-            gen = job["gen"]
-            self._bloom_job = None
-        else:
-            gen = self._bloom_build_gen(W, H, accent, active_txt, size, ctx_rows, s)
-        while True:
-            try:
-                next(gen)
-            except StopIteration as stop:
-                assets = stop.value
-                break
-        self._bloom_store(key, assets)
-        return assets
-
-    def _bloom_prefetch(self, W: int, H: int, accent, words, w_idx: int, budget: float = 0.008):
-        """Spends a few milliseconds per frame baking the next word's assets."""
-        nxt = w_idx + 1
-        if not words or nxt >= len(words):
-            self._bloom_job = None
-            return
-        spec = self._bloom_word_spec(words, nxt, W)
-        key = self._bloom_cache_key(W, H, accent, *spec)
-        cache = getattr(self, "_bloom_cache", None)
-        if cache is not None and cache.get(key) is not None:
-            self._bloom_job = None
-            return
-        job = getattr(self, "_bloom_job", None)
-        if job is None or job.get("key") != key:
-            job = {"key": key, "gen": self._bloom_build_gen(W, H, accent, *spec, self.font_scale)}
-            self._bloom_job = job
-        deadline = time.perf_counter() + budget
-        while True:
-            try:
-                next(job["gen"])
-            except StopIteration as stop:
-                self._bloom_store(key, stop.value)
-                self._bloom_job = None
-                return
-            if time.perf_counter() >= deadline:
-                return
-
-    def _render_bloom_scene(self, img, words, w_idx, w_u, eff_pos, anim_t, accent, text_col, sec=None, album_art=None):
-        """Glowing word-by-word stage: one huge bold word zooms up out of the screen on a streak,
-        the last few sung words stack small above it, all over a vivid album-colour wash."""
-        W, H = img.size
-        img.paste(self._stage_background(W, H, accent, sec or accent, "Bloom", album_art), (0, 0))
-        d = ImageDraw.Draw(img)
-        s = self.font_scale
-
-        # Drifting light specks, as in a dusty projector beam.
-        rng = random.Random(8661)
-        for _ in range(34):
-            bx = rng.uniform(0.0, 1.0) * W
-            by = rng.uniform(0.0, 1.0) * H
-            spd = rng.uniform(4.0, 16.0)
-            rad = rng.choice((1, 1, 1, 2))
-            a0 = rng.randint(60, 170)
-            x = int((bx + math.sin(anim_t * 0.4 + by * 0.02) * 9.0) % W)
-            y = int((by - anim_t * spd) % H)
-            d.ellipse([x, y, x + rad, y + rad], fill=(255, 245, 250, a0))
-
-        if not words:
-            return img
-        w_idx = max(0, min(len(words) - 1, w_idx))
-        active_txt, size, ctx = self._bloom_word_spec(words, w_idx, W)
-        ctx_layer, ctx_off, patch, glow, streak, pw, ph, pad, th = self._bloom_assets(
-            W, H, accent, active_txt, size, ctx, s
-        )
-        motion = self._bloom_motion
-        word = words[w_idx]
-        elapsed = max(0.0, eff_pos - float(word.get("start", eff_pos)))
-        entry_dur = 0.24 / max(0.25, float(motion.get("speed", 1.0)))
-        e = min(1.0, elapsed / entry_dur)
-        ee = _ease_out_cubic(e)
-        inv = 1.0 - ee
-        zoom = float(motion.get("zoom", 1.0))
-        beat = max(0.0, min(1.0, self._audio_bloom))
-
-        cx = W * 0.5
-        rest_cy = H * 0.60
-        rise = inv * size * (0.75 + 0.45 * zoom)
-        scale = (1.0 + inv * 0.38 * zoom) * (1.0 + 0.012 * math.sin(anim_t * 2.3) + 0.025 * beat)
-        cy = rest_cy + rise
-
-        def comp(layer, x, y):
-            # alpha_composite rejects negative destinations: crop the overhang instead.
-            x, y = int(x), int(y)
-            if x < 0 or y < 0:
-                cx0, cy0 = max(0, -x), max(0, -y)
-                if cx0 >= layer.width or cy0 >= layer.height:
-                    return
-                layer = layer.crop((cx0, cy0, layer.width, layer.height))
-                x, y = max(0, x), max(0, y)
-            if x < W and y < H:
-                img.alpha_composite(layer, (x, y))
-
-        def put(layer, factor, center_y, alpha=1.0):
-            if factor != 1.0:
-                layer = layer.resize((max(2, int(layer.width * factor)), max(2, int(layer.height * factor))),
-                                     Image.Resampling.BICUBIC)
-            if alpha < 0.995:
-                layer = _scale_alpha(layer, max(0.0, alpha))
-            comp(layer, cx - layer.width * 0.5, center_y - layer.height * 0.5)
-
-        # Previous hero word lifts away and shrinks into the context stack.
-        if w_idx > 0 and inv > 0.02:
-            cache = getattr(self, "_bloom_cache", {})
-            prev_key = self._bloom_cache_key(W, H, accent, *self._bloom_word_spec(words, w_idx - 1, W))
-            prev = cache.get(prev_key)
-            if prev:
-                put(prev[2], 1.0 - 0.6 * ee, rest_cy - ee * size * 0.7, 0.55 * inv * inv)
-
-        # Context ladder sits just above the resting hero glyph and settles in with it.
-        if ctx_layer is not None:
-            glyph_top = rest_cy - th * 0.5
-            lx = int(cx + ctx_off[0])
-            ly = int(glyph_top + ctx_off[1] + inv * size * 0.22)
-            layer = ctx_layer if ee > 0.99 else _scale_alpha(ctx_layer, 0.35 + 0.65 * ee)
-            comp(layer, lx, ly)
-
-        # Zoom streak trails below the word while it is still flying in.
-        streak_k = float(motion.get("blur", 1.0)) * (inv ** 1.1)
-        if streak_k > 0.03:
-            st = streak.resize((max(2, int(streak.width * scale)), max(2, int(streak.height * scale))),
-                               Image.Resampling.BILINEAR)
-            st = _scale_alpha(st, min(1.0, streak_k))
-            top = cy - ph * scale * 0.5
-            comp(st, cx - st.width * 0.5, top)
-
-        put(glow, scale, cy, min(1.0, 0.78 + 0.22 * beat + 0.25 * inv))
-        hero = patch if scale == 1.0 else patch.resize(
-            (max(2, int(patch.width * scale)), max(2, int(patch.height * scale))), Image.Resampling.BICUBIC)
-        hero_a = 0.55 + 0.45 * min(1.0, e * 1.6)
-        if hero_a < 0.995:
-            hero = _scale_alpha(hero, hero_a)
-        hx, hy = cx - hero.width * 0.5, cy - hero.height * 0.5
-        comp(hero, hx, hy)
-        # Bloom's hero glyph is baked white; tint it with the pale shimmer at its projected size.
-        comp(self._shimmer_overlay(hero, anim_t, tone=0.40), hx, hy)
-
-        # Keep baking the next word's assets from here on, so the frame that starts the
-        # next word is already a cache hit instead of a one-off build.
-        self._bloom_prefetch(W, H, accent, words, w_idx)
-        return img
-
     def _render_karaoke_scene(self, img, words, w_idx, w_u, anim_t, accent, sec, text_col, album_art=None):
         """Poster karaoke: black-weight wrapped line on blurred album colour, active word lit + caret."""
         W, H = img.size
@@ -4930,6 +4908,8 @@ class SyncedLyricsOverlay:
         key = (W, H, tuple(accent), tuple(sec), tuple(text_col), id(album_art), line_txt, w_idx, round(self.font_scale, 3), round(w_u, 3), int(anim_t * 60))
         if getattr(self, "_kara_key", None) == key and getattr(self, "_kara_plate", None) is not None:
             img.paste(self._kara_plate, (0, 0))
+            if getattr(self, "_kara_hint_rect", None):
+                self._frame_hint = (id(img), self._kara_hint_rect, id(self._stage_bg))
             return img
 
         img.paste(self._stage_background(W, H, accent, sec, "Karaoke", album_art), (0, 0))
@@ -4961,14 +4941,26 @@ class SyncedLyricsOverlay:
         top = int(H * 0.50 - (line_h * len(rows)) * 0.5)
 
         def _paste_word(txt, font, fill, cxp, cyp, angle):
-            fox, foy, fw, fh, is_sh, fu = self._text_box(d, txt, font)
-            p_pad = int(font.size * 0.30) + 6
-            patch = Image.new("RGBA", (max(2, int(fw + p_pad * 2)), max(2, int(fh + p_pad * 2))), (0, 0, 0, 0))
-            pd = ImageDraw.Draw(patch)
-            self._stamp_text(patch, pd, p_pad - (0 if is_sh else fox), p_pad - (0 if is_sh else foy),
-                             txt, fu, fill, shadow_alpha=0)
-            if abs(angle) > 0.05:
-                patch = patch.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+            # Each word keeps a fixed tilt, so its rotated patch is reused until its size or colour
+            # changes (rotating ~10 words a frame cost ~19 ms).
+            pkey = (txt, int(font.size), tuple(fill), round(angle, 3))
+            pcache = getattr(self, "_kara_patch_cache", None)
+            if pcache is None:
+                pcache = {}
+                self._kara_patch_cache = pcache
+            patch = pcache.get(pkey)
+            if patch is None:
+                fox, foy, fw, fh, is_sh, fu = self._text_box(d, txt, font)
+                p_pad = int(font.size * 0.30) + 6
+                patch = Image.new("RGBA", (max(2, int(fw + p_pad * 2)), max(2, int(fh + p_pad * 2))), (0, 0, 0, 0))
+                pd = ImageDraw.Draw(patch)
+                self._stamp_text(patch, pd, p_pad - (0 if is_sh else fox), p_pad - (0 if is_sh else foy),
+                                 txt, fu, fill, shadow_alpha=0)
+                if abs(angle) > 0.05:
+                    patch = patch.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+                if len(pcache) > 160:
+                    pcache.clear()
+                pcache[pkey] = patch
             img.alpha_composite(patch, (int(cxp - patch.width * 0.5), int(cyp - patch.height * 0.5)))
 
         def _paste_gradient_word(txt, font, cxp, cyp, alpha):
@@ -5076,6 +5068,11 @@ class SyncedLyricsOverlay:
 
         self._kara_plate = img.copy()
         self._kara_key = key
+        # Everything drawn over the static background sits in the lyric block (+ glow and caret).
+        pad = int(size * 1.4) + 40
+        self._kara_hint_rect = (max(0, int(W * 0.5 - maxw * 0.5) - pad), max(0, int(top) - pad),
+                                min(W, int(W * 0.5 + maxw * 0.5) + pad), min(H, int(top + line_h * len(rows)) + pad))
+        self._frame_hint = (id(img), self._kara_hint_rect, id(self._stage_bg))
         return img
 
     # Black sheet opacity for Lyrics Cutout, and how much an upcoming (not yet sung) word is cut.
@@ -5207,6 +5204,12 @@ class SyncedLyricsOverlay:
         if style == "Lyrics Cutout" or getattr(self.backdrop_engine, "backdrop_style", "") == "Lyrics Cutout":
             return self._render_cutout_scene(img, lyrics, idx, w_idx, eff_pos, title, artist)
 
+        # Bloom keeps its own scene through intros, gaps and missing lyrics (title card).
+        if style == "Bloom":
+            return self._bloom().render_rgba(
+                W, H, flat_words if lyrics else [], eff_pos, anim_t, title, artist, album_art,
+                accent, sec, self.font_scale)
+
         # Creative Audio-Reactive Visualizer whenever no lyrics are being sung (instrumental tracks, intros, & interludes!)
         if not lyrics or idx < 0 or self._in_instrumental_gap(lyrics, idx, eff_pos):
             return self._render_no_lyrics_visualizer(
@@ -5297,8 +5300,7 @@ class SyncedLyricsOverlay:
                     if patch is not None:
                         ey = int(yy - patch.height * 0.5) + (int(-4 * math.sin(anim_t * 7.0)) if is_act else 0)
                         self._stamp_icon(img, x0, ey, ico, fe_v, accent, is_active=is_act, alpha_mul=alpha / 255.0)
-            glow_blur = glow_layer.filter(ImageFilter.GaussianBlur(radius=13))
-            return Image.alpha_composite(glow_blur, img)
+            return _glow_under(glow_layer, img, 13)
 
         # ---- 4. BRANCHES (1:1 Verci horizontal wave + vertical pin stems & word labels) ----
         if style == "Branches":
@@ -5358,8 +5360,7 @@ class SyncedLyricsOverlay:
                     glow_img=glow_layer, shimmer_t=anim_t if is_cur else None
                 )
 
-            glow_blur = glow_layer.filter(ImageFilter.GaussianBlur(radius=9))
-            return Image.alpha_composite(glow_blur, img)
+            return _glow_under(glow_layer, img, 9)
 
         # ---- 5. CODESTYLE / CODESTYLE VISUAL (1:1 floating Verci code syntax, no dark window box) ----
         if style in ("Codestyle", "Codestyle Visual"):
@@ -5482,8 +5483,7 @@ class SyncedLyricsOverlay:
             )
             if next_text:
                 self._draw_centered_with_shadow(d, int(H * 0.70), next_text[:60], f_sub, (190, 200, 215, 135), canvas_img=img)
-            glow_blur = glow_layer.filter(ImageFilter.GaussianBlur(radius=19))
-            return Image.alpha_composite(glow_blur, img)
+            return _glow_under(glow_layer, img, 19)
 
         # ---- 6b. SHIP (1:1 Verci 3D drifting wall: words land progressively with centered white focus pill) ----
         if style == "Ship":
@@ -5532,7 +5532,7 @@ class SyncedLyricsOverlay:
                     self._draw_text_shadow(wd, tx, ty, w_txt, f_ship, (235, 242, 252, alpha), shadow_alpha=175, canvas_img=wall)
             tilt = 2.8 * math.sin(anim_t * 0.48)
             if abs(tilt) > 0.2:
-                wall = wall.rotate(tilt, resample=Image.Resampling.BILINEAR)
+                wall = _rotate_content(wall, tilt, Image.Resampling.BILINEAR)
             return wall
 
         # ---- 6c. WEB (Whole 360° scalloped web + centered chrome spider + Constellation-style glowing sung connections) ----
@@ -5653,8 +5653,7 @@ class SyncedLyricsOverlay:
                     f_w = self._get_font("reg", int(18 * min(1.6, s)))
                     self._draw_word_with_opt_icon(img, d, nx, ny - int(16 * min(1.5, s)), wobj["word"], f_w, (215, 224, 240, 128), shadow_a=135)
 
-            glow_blur = glow_layer.filter(ImageFilter.GaussianBlur(radius=9))
-            return Image.alpha_composite(glow_blur, img)
+            return _glow_under(glow_layer, img, 9)
 
         # ---- 6d. NATIVE DESIGN (Apple Maps widget + iOS Lock Screen + stacked iMessage bubbles from video) ----
         if style == "Native Design":
@@ -5686,10 +5685,6 @@ class SyncedLyricsOverlay:
             if next_text:
                 self._draw_centered_with_shadow(d, int(H * 0.65) + glide_y // 2, next_text[:62], f_sub, (185, 195, 215, 165), canvas_img=img)
             return img
-
-        # ---- 7b. BLOOM (glowing zoom-in word over a vivid album-colour wash) ----
-        if style == "Bloom":
-            return self._render_bloom_scene(img, words, w_idx, w_u, eff_pos, anim_t, accent, text_col, sec, album_art)
 
         # ---- 7c. KARAOKE (poster black-weight line on blurred album colour) ----
         if style == "Karaoke":
