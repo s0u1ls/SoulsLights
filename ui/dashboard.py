@@ -2057,7 +2057,9 @@ class UnifiedDashboard(ctk.CTk):
         composition keeps its own slower cadence so it never ties up the UI thread.
         """
         try:
-            if self.state() != "withdrawn":
+            # Only animate while the dashboard is actually on screen (minimized counts as hidden;
+            # redrawing the hero art there cost a sizeable share of a CPU core for nothing).
+            if self.state() in ("normal", "zoomed") and self.winfo_viewable():
                 now = time.perf_counter()
                 dt = now - getattr(self, "_last_preview_t", now - 0.09)
                 self._last_preview_t = now
