@@ -505,7 +505,7 @@ class BloomScene:
             _s, _e, txt, ic, _i = seq[k]
             h = _hash32(k * 7919 + 17)
             side = 1.0 if (h & 0x100) else -1.0
-            mag = 0.08 + 0.36 * ((h >> 8) & 0xFF) / 255.0
+            mag = 0.20 + 0.45 * ((h >> 8) & 0xFF) / 255.0
             return side * mag * self.hero_size(txt, ic, base_px, W)
 
         # The view pans across to the word being sung (following the same eased steps as the
@@ -513,7 +513,10 @@ class BloomScene:
         k0 = int(math.floor(G))
         fr = G - k0
         cam = world_x(k0) + (world_x(k0 + 1) - world_x(k0)) * fr if k0 >= 0 else world_x(0) * max(0.0, 1.0 + G)
-        Y0 = H * 0.565 + 0.26 * base_px
+        # Vertical spacing follows the lyric size only up to what fits on screen, so the
+        # waiting words never leave the top and the sung word never sinks at large sizes.
+        vu = min(float(base_px), H * 0.25)
+        Y0 = H * 0.565 + 0.26 * vu
         n = len(seq)
         k_lo = max(0, int(math.floor(G)) - 1)
         k_hi = min(n - 1, int(math.ceil(G)) + 5)
@@ -554,7 +557,7 @@ class BloomScene:
                     alpha *= vis
                 # Nearer words shift more than far ones as the view pans (depth parallax).
                 x = W * 0.5 + (world_x(k) - cam) * sc
-                y = Y0 + dy * base_px
+                y = Y0 + dy * vu
                 pink = 0.0
                 # Fast passages get a shorter, softer flare so the screen is not pink non-stop.
                 gap = (starts[k + 1] - s_k) if k + 1 < n else PINK_SEC
@@ -581,7 +584,7 @@ class BloomScene:
                     continue
                 settled = False
                 sc = 1.0 + 0.95 * e
-                y = Y0 + base_px * (0.25 * e + 2.9 * e * e)
+                y = Y0 + vu * (0.25 * e + 2.9 * e * e)
                 alpha = (1.0 - e) ** 1.25 * fade
                 if alpha <= 0.004:
                     continue
@@ -834,18 +837,22 @@ class BloomScene:
 
     # ------------------------------------------------------------------ public
     def base_px(self, W: int, H: int, font_scale: float) -> int:
-        return max(16, int(HERO_FRAC * min(W, H) * max(0.4, float(font_scale or 1.0))))
+        # Above ~0.27 of the screen height four stacked rows can no longer fit, so Bloom's
+        # size stops growing there instead of letting the words collide.
+        px = HERO_FRAC * min(W, H) * max(0.4, float(font_scale or 1.0))
+        return max(16, int(min(px, H * 0.27)))
 
     def _title_layers(self, title, artist, W, H, base_px):
         layers = []
         if title:
             Fk = self.hero_size(title, None, base_px, W)
-            Y0 = H * 0.565 + 0.26 * base_px
+            vu = min(float(base_px), H * 0.25)
+            Y0 = H * 0.565 + 0.26 * vu
             layers.append(("word", -2, title, None, Fk, 1.0, W * 0.5, Y0, 1.0, 0.0, 0.0))
             if artist:
                 Fa = self.hero_size(artist, None, base_px, W)
                 layers.insert(0, ("word", -3, artist, None, Fa, SLOTS[1][0], W * 0.5,
-                                  Y0 + SLOTS[1][1] * base_px, 0.90, 0.0, 0.0))
+                                  Y0 + SLOTS[1][1] * vu, 0.90, 0.0, 0.0))
         return layers
 
     def frame_layers(self, flat_words, t_song, title, artist, W, H, font_scale, beat: float = 0.0):
