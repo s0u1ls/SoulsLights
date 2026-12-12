@@ -1638,7 +1638,7 @@ class SyncedLyricsOverlay:
         self.custom_accent = (236, 72, 153)
         self.text_color = (255, 255, 255)
         self.font_name = "Geometric"
-        self.font_scale = 2.8
+        self.font_scale = 1.0
         self.offset_sec = 0.0
         self.click_through = True
         self.script_mode = "Auto"
@@ -1698,7 +1698,7 @@ class SyncedLyricsOverlay:
             self.custom_accent = _hex_to_rgb(v.get("custom_accent_color", "#EC4899"))
             self.text_color = _hex_to_rgb(v.get("custom_text_color", "#FFFFFF"), (255, 255, 255))
             self.font_name = v.get("font", "Geometric")
-            self.font_scale = max(1.68, min(7.84, float(v.get("font_scale", 1.0)) * 2.8))
+            self.font_scale = max(0.6, min(2.8, float(v.get("font_scale", 1.0))))
             self.offset_sec = float(v.get("sync_offset_ms", 0)) / 1000.0
             self.click_through = bool(v.get("click_through", True))
             self.fade_when_paused = bool(v.get("fade_when_paused", False))
@@ -1914,7 +1914,7 @@ class SyncedLyricsOverlay:
 
     def set_font_scale(self, scale: float):
         with self._lock:
-            self.font_scale = max(1.68, min(7.84, float(scale) * 2.8))
+            self.font_scale = max(0.6, min(2.8, float(scale)))
             self._dirty_font = True
 
     def set_offset_ms(self, ms: int):
@@ -1944,6 +1944,8 @@ class SyncedLyricsOverlay:
     def set_chorus_boost(self, enable: bool):
         with self._lock:
             self.chorus_boost = bool(enable)
+            if not self.chorus_boost:
+                self.energy_boost = 0.0
 
     def set_chromatic_beat_flash(self, enable: bool):
         with self._lock:
@@ -4637,7 +4639,7 @@ class SyncedLyricsOverlay:
         ctx = tuple(w["word"] for w in words[max(0, w_idx - 3):w_idx])
 
         scratch = ImageDraw.Draw(Image.new("RGBA", (2, 2)))
-        size = int(132 * s)
+        size = int(330 * s)  # Bloom was designed around a screen-filling word
         maxw = int(W * 0.82)
         while size > 30:
             if self._measure_text(scratch, active_txt, self._get_font("bold", size))[0] <= maxw:

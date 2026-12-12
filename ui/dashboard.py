@@ -2423,7 +2423,7 @@ class UnifiedDashboard(ctk.CTk):
             y += 38
             sc = float(lyr.get("font_scale", 1.0))
             norm_sc = (max(0.6, min(2.8, sc)) - 0.6) / 2.2
-            self._draw_pop_slider(panel, pad, y, inner_w, "Lyric Size (click badge to reset)", f"{int(round(sc / 2.8 * 100))}%", norm_sc, "font_scale", 0.6, 2.8, px0, py0, f_lbl, f_val, reset_act="reset_scale")
+            self._draw_pop_slider(panel, pad, y, inner_w, "Lyric Size (click badge to reset)", f"{int(round(sc * 100))}%", norm_sc, "font_scale", 0.6, 2.8, px0, py0, f_lbl, f_val, reset_act="reset_scale")
             y += 50
 
             off_ms = int(lyr.get("sync_offset_ms", 0))
