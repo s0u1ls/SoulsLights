@@ -1,0 +1,18 @@
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Build output (PyInstaller / installer)
+build/
+dist/
+single_exe_dist/
+single_exe_spec/
+single_exe_work/
+
+# Local tool output and scratch renders
+graphify-out/
+.claude/worktrees/
+preview_*.png
+
+# Local secrets / tokens (never commit)
+server/initial_tokens.json
