@@ -199,6 +199,41 @@ def _acquire_single_instance_posix(start_minimized: bool):
         return fd, None
 
 
+def _start_thread_sampler(seconds: float):
+    """Debug aid (SOULSLIGHTS_PROFILE=<seconds>): samples every thread's stack 100x a second and
+    writes the busiest lines to profile.txt in the app data folder."""
+    import collections
+    import threading as _th
+
+    def _run():
+        counts = collections.Counter()
+        names = {}
+        me = _th.get_ident()
+        end = time.perf_counter() + seconds
+        n = 0
+        while time.perf_counter() < end:
+            for tid, frame in sys._current_frames().items():
+                if tid == me:
+                    continue
+                chain = []
+                f = frame
+                while f is not None and len(chain) < 4:
+                    chain.append(f"{os.path.basename(f.f_code.co_filename)}:{f.f_lineno} {f.f_code.co_name}")
+                    f = f.f_back
+                counts[(tid, " <- ".join(chain))] += 1
+            n += 1
+            time.sleep(0.01)
+        for t in _th.enumerate():
+            names[t.ident] = t.name
+        out = os.path.join(APP_DATA_DIR, "profile.txt")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(f"{n} samples\n")
+            for (tid, chain), c in counts.most_common(80):
+                fh.write(f"{c * 100.0 / n:5.1f}%  [{names.get(tid, tid)}]  {chain}\n")
+
+    _th.Thread(target=_run, name="profile-sampler", daemon=True).start()
+
+
 def main():
     start_minimized = "--tray" in sys.argv or "--minimized" in sys.argv
     if IS_WIN:
@@ -211,6 +246,8 @@ def main():
         return
 
     log("Starting SoulsLights...")
+    if os.environ.get("SOULSLIGHTS_PROFILE"):
+        _start_thread_sampler(float(os.environ.get("SOULSLIGHTS_PROFILE") or 30))
     tray_mgr = None
     hotkeys = None
     media_mon = None

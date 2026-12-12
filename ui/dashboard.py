@@ -375,6 +375,23 @@ def _get_cached_gradient(w: int, h: int, c_left: tuple, c_right: tuple, grain: i
     return _GRAD_CACHE[key].copy()
 
 
+def _lyric_quality_label(status: str) -> str:
+    """Status text with a plain note on how precise the current lyric timing is."""
+    st = status or ""
+    if not st.startswith("Synced"):
+        return st
+    lines = st.split("(")[0].replace("Synced", "").strip(" •")
+    if "Word Synced" in st:
+        quality = "word-timed"
+    elif "Est." in st:
+        quality = "timing estimated, use Sync Offset if off"
+    else:
+        quality = "line-timed, words estimated"
+    return f"{lines} • {quality}" if lines else quality
+
+
+_PREVIEW_LAYERS = {}  # blurred preview layers that only depend on size
+
 def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_right: tuple, is_hero: bool = False, t_phase: float = 0.0, radius: int = 0) -> Image.Image:
     """Renders 1:1 Verci Picture 1 hero artwork OR Picture 2 style card preview (static or animated on hover)."""
     img = _get_cached_gradient(w, h, c_left, c_right, 20 if is_hero else 16, hash(style_name) & 0xFFFF, radius=radius)
@@ -564,13 +581,17 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
             d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(48, 26, 150, 255))
         else:
             d.rectangle([0, 0, w, h], fill=(48, 26, 150, 255))
-        bloom_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        bd = ImageDraw.Draw(bloom_im)
-        bd.ellipse([-w * 0.45, -h * 0.05, w * 0.32, h * 1.10], fill=(236, 28, 92, 235))
-        bd.ellipse([w * 0.68, -h * 0.05, w * 1.45, h * 1.10], fill=(236, 28, 92, 220))
-        bd.ellipse([w * 0.12, -h * 0.75, w * 0.88, h * 0.26], fill=(255, 150, 40, 235))
-        bd.rectangle([0, int(h * 0.78), w, h], fill=(40, 10, 40, 210))
-        bloom_im = bloom_im.filter(ImageFilter.GaussianBlur(radius=max(4, int(h * 0.15))))
+        ck = ("bloom_bg", w, h)
+        bloom_im = _PREVIEW_LAYERS.get(ck)
+        if bloom_im is None:
+            bloom_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            bd = ImageDraw.Draw(bloom_im)
+            bd.ellipse([-w * 0.45, -h * 0.05, w * 0.32, h * 1.10], fill=(236, 28, 92, 235))
+            bd.ellipse([w * 0.68, -h * 0.05, w * 1.45, h * 1.10], fill=(236, 28, 92, 220))
+            bd.ellipse([w * 0.12, -h * 0.75, w * 0.88, h * 0.26], fill=(255, 150, 40, 235))
+            bd.rectangle([0, int(h * 0.78), w, h], fill=(40, 10, 40, 210))
+            bloom_im = bloom_im.filter(ImageFilter.GaussianBlur(radius=max(4, int(h * 0.15))))
+            _PREVIEW_LAYERS[ck] = bloom_im
         img.alpha_composite(bloom_im, (0, 0))
         if radius:
             mask = Image.new("L", (w, h), 0)
@@ -588,15 +609,25 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
         if is_hero:
             # The previous word rushing down past the viewer, smeared.
             smear_p = 0.5 + 0.5 * math.sin(t_phase * 2.2)
-            sm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            ImageDraw.Draw(sm).text((cx, int(h * 0.98)), "would", font=_load_font("segoeuib.ttf", int(big_px * 1.6)),
-                                    fill=(255, 200, 232, int(70 * smear_p)), anchor="ms")
-            sm = sm.filter(ImageFilter.BoxBlur((max(1, int(2 * s)), max(4, int(26 * s)))))
-            layer.alpha_composite(sm)
-            glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            ImageDraw.Draw(glow).text((cx, y_word), "die", font=_load_font("segoeuib.ttf", big_px),
-                                      fill=(255, 196, 228, 190), anchor="ms")
-            glow = glow.filter(ImageFilter.GaussianBlur(radius=max(4, int(12 * s))))
+            ck = ("bloom_fx", w, h, big_px)
+            fx = _PREVIEW_LAYERS.get(ck)
+            if fx is None:
+                sm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                ImageDraw.Draw(sm).text((cx, int(h * 0.98)), "would", font=_load_font("segoeuib.ttf", int(big_px * 1.6)),
+                                        fill=(255, 200, 232, 70), anchor="ms")
+                sm = sm.filter(ImageFilter.BoxBlur((max(1, int(2 * s)), max(4, int(26 * s)))))
+                glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                ImageDraw.Draw(glow).text((cx, y_word), "die", font=_load_font("segoeuib.ttf", big_px),
+                                          fill=(255, 196, 228, 190), anchor="ms")
+                glow = glow.filter(ImageFilter.GaussianBlur(radius=max(4, int(12 * s))))
+                fx = (sm, glow)
+                _PREVIEW_LAYERS[ck] = fx
+            sm, glow = fx
+            # Fade the cached smear by the pulse (alpha channel scaled, colours untouched).
+            a = sm.getchannel("A").point(lambda v, k=smear_p: int(v * k))
+            sm_now = sm.copy()
+            sm_now.putalpha(a)
+            layer.alpha_composite(sm_now)
             layer.alpha_composite(glow)
         img.alpha_composite(layer)
         d = ImageDraw.Draw(img)
@@ -2934,7 +2965,7 @@ class UnifiedDashboard(ctk.CTk):
 
     def _periodic_status_check(self):
         if time.monotonic() >= getattr(self, "_toast_until", 0.0):
-            l_status = self.engine.get_lyrics_status()
+            l_status = _lyric_quality_label(self.engine.get_lyrics_status())
             amb_on = self.engine.is_ambient_active()
             lyr_on = self.engine.is_lyrics_active()
             self.canvas.itemconfig(

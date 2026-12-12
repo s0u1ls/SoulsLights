@@ -2146,6 +2146,28 @@ class SyncedLyricsOverlay:
     def set_offset_ms(self, ms: int):
         with self._lock:
             self.offset_sec = ms / 1000.0
+            key = self.current_track_key
+        # Remember the nudge for this song only: lyric files are often off by a different
+        # amount per track, so the next song starts from its own saved offset (or zero).
+        if key and self.cfg_mgr:
+            try:
+                lyr = self.cfg_mgr.config.setdefault("lyrics", {})
+                table = lyr.setdefault("song_offsets", {})
+                if int(ms):
+                    table[key] = int(ms)
+                else:
+                    table.pop(key, None)
+                while len(table) > 600:
+                    table.pop(next(iter(table)))
+                self.cfg_mgr.save_config()
+            except Exception:
+                pass
+
+    def _song_offset_ms(self, key: str) -> int:
+        try:
+            return int(self.cfg_mgr.config.get("lyrics", {}).get("song_offsets", {}).get(key, 0))
+        except Exception:
+            return 0
 
     def set_script_mode(self, mode: str):
         m = mode if mode in ("Auto", "Native", "Romanized") else "Auto"
@@ -2864,6 +2886,10 @@ class SyncedLyricsOverlay:
                             self.lyrics_status = "Idle"
                         elif tkey != self.current_track_key:
                             self.current_track_key = tkey
+                            if self.cfg_mgr:
+                                song_ms = self._song_offset_ms(tkey)
+                                self.offset_sec = song_ms / 1000.0
+                                self.cfg_mgr.config.setdefault("lyrics", {})["sync_offset_ms"] = song_ms
                             self.current_lyrics = []
                             self._flat_words = []
                             self._init_constellation_sky(self._mon["w"], self._mon["h"], tkey)
@@ -2942,6 +2968,13 @@ class SyncedLyricsOverlay:
                     continue
 
                 win_x, win_y = (self._mon["x"], self._mon["y"]) if curr_is_fs else self._get_center_pos()
+                if self.backdrop_engine is not None:
+                    # Bloom / Karaoke paint an opaque full screen, so the backdrop behind them
+                    # can rest (the edge glow stays: it sits above).
+                    self.backdrop_engine.covered = bool(
+                        curr_is_fs and style in ("Bloom", "Karaoke") and status != "Idle"
+                        and title and title not in _NO_MEDIA_TITLES and overlay_alpha > 250
+                        and getattr(self.backdrop_engine, "backdrop_style", "") != "Lyrics Cutout")
 
                 if spawn_fetch:
                     threading.Thread(
@@ -3057,7 +3090,8 @@ class SyncedLyricsOverlay:
                         buf = surf.pixel_buffer()
                         drew = self._bloom().present(
                             buf, self.OVERLAY_W, self.OVERLAY_H, flat_snap if lyrics_snap else [],
-                            eff_pos, anim_t, title, artist, album_art, eff_acc, eff_sec, self.font_scale)
+                            eff_pos, anim_t, title, artist, album_art, eff_acc, eff_sec, self.font_scale,
+                            beat=(self._audio_bloom if is_playing else 0.0))
                         self._bloom_view_ref = self._bloom().dib_views(buf, self.OVERLAY_W, self.OVERLAY_H)[0]
                         last_presented = ("bloom", 0, 0)
                         self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
@@ -3119,6 +3153,8 @@ class SyncedLyricsOverlay:
                     time.sleep(0.05)
                     next_frame = time.perf_counter() + target_dt
         finally:
+            if self.backdrop_engine is not None:
+                self.backdrop_engine.covered = False
             audio.dispose()
             surf.dispose()
             if IS_WIN and self.hwnd:

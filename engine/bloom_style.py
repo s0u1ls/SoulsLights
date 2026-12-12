@@ -489,7 +489,7 @@ class BloomScene:
             k += 1
         return g
 
-    def _layers(self, seq, starts, t: float, W: int, H: int, base_px: int):
+    def _layers(self, seq, starts, t: float, W: int, H: int, base_px: int, beat: float = 0.0):
         """Everything to draw this frame, back to front, plus whether the frame is settled."""
         layers = []
         settled = True
@@ -541,8 +541,16 @@ class BloomScene:
                 x = W * 0.5 + side * mag * Fk * xf
                 y = Y0 + dy * base_px
                 pink = 0.0
-                if s_k <= t < s_k + PINK_SEC:
-                    pink = (1.0 - (t - s_k) / PINK_SEC) ** 1.3
+                # Fast passages get a shorter, softer flare so the screen is not pink non-stop.
+                gap = (starts[k + 1] - s_k) if k + 1 < n else PINK_SEC
+                pink_len = max(0.12, min(PINK_SEC, gap * 0.8))
+                if s_k <= t < s_k + pink_len:
+                    strength = max(0.35, min(1.0, (gap - 0.12) / 0.40))
+                    pink = strength * (1.0 - (t - s_k) / pink_len) ** 1.3
+                    settled = False
+                if q < 0.02 and k <= latest and beat > 0.04:
+                    # The word being sung swells a touch on the beat.
+                    sc *= 1.0 + 0.035 * min(1.0, beat)
                     settled = False
                 alpha *= fade
                 if alpha <= 0.004:
@@ -825,12 +833,12 @@ class BloomScene:
                                   Y0 + SLOTS[1][1] * base_px, 0.90, 0.0, 0.0))
         return layers
 
-    def frame_layers(self, flat_words, t_song, title, artist, W, H, font_scale):
+    def frame_layers(self, flat_words, t_song, title, artist, W, H, font_scale, beat: float = 0.0):
         base_px = self.base_px(W, H, font_scale)
         seq, starts = self._sequence(flat_words)
         if not seq:
             return self._title_layers(title, artist, W, H, base_px), True, [], base_px
-        layers, settled, streaks = self._layers(seq, starts, t_song, W, H, base_px)
+        layers, settled, streaks = self._layers(seq, starts, t_song, W, H, base_px, beat)
         if t_song < starts[0] - LOOKAHEAD_SEC - 0.6:
             # Intro: show the track until the first words come into view.
             fade = min(1.0, (starts[0] - LOOKAHEAD_SEC - 0.6 - t_song) / 0.6)
@@ -848,20 +856,20 @@ class BloomScene:
         return tuple((l[0], l[1], l[2], l[4], round(l[5], 4), int(round(l[6])), int(round(l[7])),
                       round(l[8], 3), round(l[9], 3), round(l[10], 3)) for l in layers)
 
-    def render_rgba(self, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale):
+    def render_rgba(self, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale, beat=0.0):
         """Full frame in normal RGBA order (crossfades, macOS, previews)."""
         bg = self._ensure_background(W, H, album_art, accent, sec, swap=False)
-        layers, _settled, streaks, _b = self.frame_layers(flat_words, t_song, title, artist, W, H, font_scale)
+        layers, _settled, streaks, _b = self.frame_layers(flat_words, t_song, title, artist, W, H, font_scale, beat)
         img = Image.new("RGBA", (W, H))
         self._compose(img, bg, layers, False, W, H)
         self._draw_particles(img, t_song, anim_t, streaks, W, H, False)
         return img
 
-    def present(self, buf, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale):
+    def present(self, buf, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale, beat=0.0):
         """Draws one frame straight into the layered window's BGRA pixel memory (`buf`)."""
         view, bands = self.dib_views(buf, W, H)
         bg = self._ensure_background(W, H, album_art, accent, sec, swap=True)
-        layers, settled, streaks, _b = self.frame_layers(flat_words, t_song, title, artist, W, H, font_scale)
+        layers, settled, streaks, _b = self.frame_layers(flat_words, t_song, title, artist, W, H, font_scale, beat)
         sig = (self._bg_key, self._sig(layers))
         if settled and sig == self._static_sig and self._static_img is not None and self._static_swap:
             # Nothing but slow dust moves: refresh at half rate and let the caller skip the push.

@@ -1285,6 +1285,13 @@ class AlbumBackdropEngine:
                             user32.DispatchMessageW(ctypes.byref(msg))
 
                 now = time.perf_counter()
+                if getattr(self, "covered", False) and not self._dirty_monitors:
+                    # An opaque full-screen lyric style (Bloom, Karaoke) hides the backdrop
+                    # completely: skip drawing it until it can be seen again.
+                    last_t = now
+                    time.sleep(0.1)
+                    next_frame = time.perf_counter() + target_dt
+                    continue
                 dt = max(0.004, min(0.08, now - last_t))
                 last_t = now
 
