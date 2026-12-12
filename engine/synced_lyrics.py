@@ -1034,7 +1034,16 @@ class LyricsFetcher:
         if a_low in _GENERIC_ARTISTS and t_no_notif in _SOCIAL_FEED_TITLES:
             return [], "Social/Browser feed"
 
+        # Clips shorter than a song (ads, previews, social tabs) never get lyrics: a match there is
+        # always a wrong song.
+        if 0.0 < float(duration or 0.0) < 35.0:
+            return [], "Too short for a song"
+
         key = f"{a_low} - {t_low} [{sm}]"
+        # A recent failed lookup is not retried on every player flicker.
+        miss_t = getattr(self, "_misses", {}).get(key)
+        if miss_t is not None and not force_refresh and time.time() - miss_t < 600.0:
+            return [], "None"
         with self._cache_lock:
             cached = None if force_refresh else self.cache.get(key)
         if isinstance(cached, dict) and cached.get("lines"):
@@ -1056,6 +1065,10 @@ class LyricsFetcher:
             lrc_res[0] = self._fetch_from_lrclib(title, artist, album, duration, script_mode=sm)
 
         def _run_ne():
+            # NetEase matches on title words alone when the artist is unknown, which pairs browser
+            # tabs with random songs; only trust it when there is a real artist.
+            if a_low in _GENERIC_ARTISTS or a_low in ("unknown artist", ""):
+                return
             ne_res[0] = self._fetch_from_netease(title, artist, duration)
 
         t1 = threading.Thread(target=_run_lrc, daemon=True)
@@ -1096,6 +1109,11 @@ class LyricsFetcher:
             self._save_cache()
             self._log(f"Resolved {len(lines)} lines via {source} for '{title}'")
         else:
+            if not hasattr(self, "_misses"):
+                self._misses = {}
+            if len(self._misses) > 200:
+                self._misses.clear()
+            self._misses[key] = time.time()
             self._log(f"No lyrics found for '{artist}' - '{title}'")
         return lines, source
 

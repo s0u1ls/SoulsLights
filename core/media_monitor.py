@@ -407,6 +407,11 @@ class MediaMonitor:
                         score += 40
                     if is_spotify:
                         score += 10
+                # Stay on the current player when another one only ties it, so two paused tabs
+                # don't flip the overlay (and its lyric lookup) back and forth every poll.
+                cur = self._active_session
+                if cur is not None and src and src == (getattr(cur, "source_app_user_model_id", "") or ""):
+                    score += 5
                 scored.append((score, s))
             except Exception:
                 continue
