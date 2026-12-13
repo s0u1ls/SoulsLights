@@ -97,6 +97,12 @@ def _padded_inward_glow(w, h, corner_r, inset, blur_r, gain=1.0):
     return cropped.point(lut)
 
 
+def _gauss_kernel(sigma, half):
+    k = [math.exp(-0.5 * (i / sigma) ** 2) for i in range(-half, half + 1)]
+    t = sum(k)
+    return [v / t for v in k]
+
+
 def _build_theta_lut(lw, lh):
     """Precomputes angular perimeter coordinate (0..255) around screen center."""
     cx = lw * 0.5
@@ -399,75 +405,153 @@ class AmbientGlowEngine:
             base = base.point(lut_dim)
             surge = surge.point(lut_dim)
 
-        if glow_style in ("Edges", "Corners", "Sides"):
-            # Shaped styles replace the thin rim with a wide light field of their own:
-            #   Edges   - soft light pooled along every edge
-            #   Corners - light blooming out of the four corners
-            #   Sides   - smooth vertical lines of light down the left and right sides
-            # The razor rim is kept only where the field is lit, so it reads as the light source.
-            dim = (0.22 + 0.78 * glow_c) if glow_c < 1.0 else 1.0
-            fields = []
-            for is_surge in (False, True):
-                field = self._style_field(w, h, glow_style, glow_c, is_surge)
-                rim = ImageChops.multiply(core_hi, field.point(lambda p: min(255, p * 3)))
-                m = ImageChops.lighter(field, rim)
-                if dim < 1.0:
-                    m = m.point([int(i * dim) for i in range(256)])
-                fields.append(ImageChops.darker(m, corner_clip))
-            return fields[0], fields[1]
-
         base = ImageChops.darker(base, corner_clip)
         surge = ImageChops.darker(surge, corner_clip)
         return base, surge
 
-    def _style_field(self, w, h, glow_style, glow_c, surge=False):
-        """Wide alpha field for the Edges / Corners / Sides glow styles (built at half res)."""
-        hw, hh = max(64, w // 2), max(64, h // 2)
-        m = min(hw, hh)
-        reach = 0.75 + 0.35 * min(1.5, glow_c)
-        grow = 1.30 if surge else 1.0
-        gain = min(2.4, 1.05 + 0.30 * glow_c) * (1.18 if surge else 1.0)
+    # ------------------------------------------------------------------
+    # Edges / Corners / Sides
+    #
+    # Built like Rim: a crisp line of light right at the bezel, a tight bright collar and a
+    # short soft tail, summed as light energy and tone-mapped (1 - e^-E) so nothing clips into
+    # a flat band. Only where the light sits changes per style, and each style gets windows
+    # only where it is lit (four corner squares, two side bars, four strips).
+    #
+    # Colour comes from a full-res angle map per window: each frame is a palette lookup and a
+    # masked paste straight into the window's DIB, with no per-frame resizing.
+    # ------------------------------------------------------------------
+    _THICK_K = {"subtle": 0.85, "normal": 1.0, "thick": 1.2, "immersive": 1.4}
+
+    def _soft_params(self, w, h, glow_style, glow_c, thickness):
+        dpi_s = max(0.75, min(2.2, w / 1920.0))
+        tk = self._THICK_K.get(thickness, 1.0)
+        g = max(0.0, min(3.0, glow_c))
+        reach = (0.80 + 0.22 * min(2.0, g)) * tk * dpi_s
+        # Surge (beat) fields reach 18% further; window extents are sized for them.
+        sr = reach * 1.18
+        if glow_style == "Edges":
+            ext = 4.4 * 20.0 * sr
+        elif glow_style == "Sides":
+            ext = 4.4 * 34.0 * sr
+        else:  # Corners: radius of the lit quarter-disc round each corner
+            ext = 1.9 * 150.0 * sr
+        ext = int(min(ext, 0.46 * min(w, h)))
+        ext += ext & 1
+        return dpi_s, tk, g, reach, max(16, ext)
+
+    def _soft_windows(self, w, h, glow_style, ext):
+        """Window rectangles (x, y, w, h) for a shaped style, in monitor coordinates."""
+        if glow_style == "Corners":
+            return [(0, 0, ext, ext), (w - ext, 0, ext, ext),
+                    (0, h - ext, ext, ext), (w - ext, h - ext, ext, ext)]
+        if glow_style == "Sides":
+            return [(0, 0, ext, h), (w - ext, 0, ext, h)]
+        return [(0, 0, w, ext), (0, h - ext, w, ext),
+                (0, ext, ext, h - 2 * ext), (w - ext, ext, ext, h - 2 * ext)]
+
+    def _soft_field(self, w, h, glow_style, glow_c, thickness, surge, ext, rect):
+        """Alpha field (float 0..1) of a shaped style over one window rectangle."""
+        import numpy as np
+        dpi_s, tk, g, reach, _ = self._soft_params(w, h, glow_style, glow_c, thickness)
+        if surge:
+            reach *= 1.18
+        energy = (0.85 + 0.15 * min(2.0, g)) * (1.35 if surge else 1.0)
+        x0, y0, rw, rh = rect
+        xs = np.arange(x0, x0 + rw, dtype=np.float32) + 0.5
+        ys = np.arange(y0, y0 + rh, dtype=np.float32) + 0.5
+        line_r = 1.3 * dpi_s * (0.85 + 0.25 * tk)
+
+        def smooth_out(d, lo, hi):
+            t = np.clip((d - lo) / max(1e-3, hi - lo), 0.0, 1.0)
+            return 1.0 - t * t * (3.0 - 2.0 * t)
+
+        # Distance inside the screen's rounded outline, so the line follows the corner arcs.
+        R = 22.0 * dpi_s
+        qx = np.abs(xs - w * 0.5)[None, :] - (w * 0.5 - R)
+        qy = np.abs(ys - h * 0.5)[:, None] - (h * 0.5 - R)
+        out = (np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+               + np.minimum(np.maximum(qx, qy), 0.0) - R)
+        d_in = np.maximum(-out, 0.0)
+        clip = np.clip(0.5 - out, 0.0, 1.0)          # anti-aliased outer corner
 
         if glow_style == "Edges":
-            f = _padded_inward_glow(hw, hh, max(4, m // 22), inset=0,
-                                    blur_r=max(4.0, m * 0.055 * reach * grow), gain=gain)
-            f = f.point([int(min(255, ((i / 255.0) ** 1.25) * 255)) for i in range(256)])
+            c_r, b_r = 11.0 * reach, 22.0 * reach
+            e = 1.00 * np.exp(-d_in / line_r) + 0.95 * np.exp(-d_in / c_r)
+            # The soft bleed is summed from each edge: corners glow a little hotter, no crease.
+            bx = np.exp(-xs / b_r) + np.exp(-(w - xs) / b_r)
+            by = np.exp(-ys / b_r) + np.exp(-(h - ys) / b_r)
+            e = e + 0.30 * (bx[None, :] + by[:, None])
+            dmin = np.minimum(np.minimum(xs, w - xs)[None, :], np.minimum(ys, h - ys)[:, None])
+            win = smooth_out(dmin, 0.60 * ext, ext)
+        elif glow_style == "Sides":
+            c_r, b_r = 13.0 * reach, 32.0 * reach
 
-        elif glow_style == "Corners":
-            f = Image.new("L", (hw, hh), 0)
-            fd = ImageDraw.Draw(f)
-            r = max(18, int(m * 0.18 * reach * grow))
-            for cx, cy in ((0, 0), (hw, 0), (0, hh), (hw, hh)):
-                fd.ellipse([cx - r, cy - r, cx + r, cy + r], fill=255)
-            f = f.filter(ImageFilter.GaussianBlur(radius=max(6, r * 0.50)))
-            f = f.point([int(min(255, ((i / 255.0) ** 1.35) * 255 * gain)) for i in range(256)])
+            def prof(d):
+                return (1.00 * np.exp(-d / line_r) + 1.00 * np.exp(-d / c_r)
+                        + 0.34 * np.exp(-d / b_r))
+            dl, dr = xs, w - xs
+            e = (prof(dl) + prof(dr))[None, :]
+            # Full strength down most of the height, easing smoothly to nothing at both ends.
+            ty = np.clip(np.minimum(ys, h - ys) / (0.24 * h), 0.0, 1.0)
+            e = e * (ty * ty * (3.0 - 2.0 * ty))[:, None]
+            win = smooth_out(np.minimum(dl, dr), 0.60 * ext, ext)[None, :]
+        else:  # Corners: L-shaped brackets of the line fading along each edge, plus a hot spot
+            arm = 150.0 * reach
+            c_r = 11.0 * reach
+            edge = 1.00 * np.exp(-d_in / line_r) + 0.95 * np.exp(-d_in / c_r)
+            e = np.zeros((rh, rw), dtype=np.float32)
+            win = np.zeros((rh, rw), dtype=np.float32)
+            for cx, cy in ((0.0, 0.0), (w, 0.0), (0.0, h), (w, h)):
+                rr = np.hypot((xs - cx)[None, :], (ys - cy)[:, None])
+                if float(rr.min()) > ext:
+                    continue
+                fade = np.exp(-(rr / arm) ** 1.6)
+                spot = 0.90 * np.exp(-rr / (30.0 * reach)) + 0.34 * np.exp(-rr / (78.0 * reach))
+                e = e + edge * fade + spot
+                win = np.maximum(win, smooth_out(rr, 0.58 * ext, ext))
+        a = (1.0 - np.exp(-2.1 * energy * e)) * win * clip
+        if g < 1.0:
+            a = a * (0.40 + 0.60 * g)
+        return a
 
-        else:  # Sides
-            band = max(6, int(hw * 0.05 * reach * grow))
-            row = Image.new("L", (hw, 1), 0)
-            px = row.load()
-            for x in range(min(int(band * 2.2), hw // 2)):
-                v = int(min(255, 255 * gain * math.exp(-3.0 * x / band)))
-                px[x, 0] = max(px[x, 0], v)
-                px[hw - 1 - x, 0] = max(px[hw - 1 - x, 0], v)
-            f = row.resize((hw, hh), Image.Resampling.BILINEAR)
-            # Taper the lines toward the top and bottom so they read as smooth strokes.
-            col = Image.new("L", (1, hh), 0)
-            cp = col.load()
-            taper = max(1, int(hh * 0.16))
-            for y in range(hh):
-                d = min(y, hh - 1 - y) / taper
-                t = min(1.0, d)
-                cp[0, y] = int(255 * (0.35 + 0.65 * t * t * (3 - 2 * t)))
-            f = ImageChops.multiply(f, col.resize((hw, hh), Image.Resampling.BILINEAR))
+    @staticmethod
+    def _theta_region(w, h, rect, rng):
+        """Full-res angle map (same mapping as _build_theta_lut), dithered so the 256 steps
+        round the screen never show as bands."""
+        import numpy as np
+        x0, y0, rw, rh = rect
+        dx = (np.arange(x0, x0 + rw, dtype=np.float32) + 0.5 - w * 0.5) / (w * 0.5)
+        dy = (np.arange(y0, y0 + rh, dtype=np.float32) + 0.5 - h * 0.5) / (h * 0.5)
+        ang = np.arctan2(dy[:, None], dx[None, :])
+        t = (ang + math.pi) / (2.0 * math.pi) * 255.999 + (rng.random((rh, rw), dtype=np.float32) - 0.5)
+        return Image.fromarray(np.floor(t).astype(np.int32).__mod__(256).astype(np.uint8), "L")
 
-        # Roll the faint tail down to exactly zero so the field ends inside the strip windows
-        # instead of being cut off by their inner edge.
-        f = f.point([0 if i < 6 else int(i * min(1.0, ((i - 6) / 30.0) ** 0.8)) for i in range(256)])
-        return f.resize((w, h), Image.Resampling.BILINEAR)
+    def _build_soft_masks(self, w, h, glow_style, glow_c, thickness):
+        """Window rectangles plus, per window, (base mask, surge mask, angle map) at full res."""
+        import numpy as np
+        ext = self._soft_params(w, h, glow_style, glow_c, thickness)[4]
+        rects = self._soft_windows(w, h, glow_style, ext)
+        rng = np.random.default_rng(7)
+        base, surge, theta = [], [], []
+        for rect in rects:
+            for is_surge, dst in ((False, base), (True, surge)):
+                a = self._soft_field(w, h, glow_style, glow_c, thickness, is_surge, ext, rect)
+                # Dither to 8 bits so the long soft tails do not band.
+                a8 = np.clip(a * 255.0 + rng.random(a.shape, dtype=np.float32) - 0.5, 0, 255)
+                dst.append(Image.fromarray(a8.astype(np.uint8), "L"))
+            theta.append(self._theta_region(w, h, rect, rng))
+        return rects, base, surge, theta
 
     def _build_color_frame(self, theta_img, palette, gradient_mode, phase_rad, anim_time, anim_mode, balance, bloom, peak):
         """Generates vivid N-color cyclic angular plasma RGB texture (and droplet/prism spatial alpha LUT)."""
+        lut_r, lut_g, lut_b, drop_lut = self._color_luts(
+            palette, gradient_mode, phase_rad, anim_time, anim_mode, balance, bloom, peak)
+        rgb_img = Image.merge("RGB", (theta_img.point(lut_r), theta_img.point(lut_g), theta_img.point(lut_b)))
+        drop_lo = theta_img.point(drop_lut).filter(ImageFilter.GaussianBlur(radius=1.5)) if drop_lut is not None else None
+        return rgb_img, drop_lo
+
+    def _color_luts(self, palette, gradient_mode, phase_rad, anim_time, anim_mode, balance, bloom, peak):
+        """Colour (R, G, B) and travelling-light alpha lookup tables indexed by screen angle."""
         base_boost = 1.08 + bloom * 0.48 + peak * 0.16
         sat_lift = 1.28 + bloom * 0.36
         pal_src = list(palette) if palette else [self.album_c1, self.album_c2]
@@ -624,9 +708,7 @@ class AmbientGlowEngine:
             lut_g[i] = max(0, min(255, int(g)))
             lut_b[i] = max(0, min(255, int(b)))
 
-        rgb_img = Image.merge("RGB", (theta_img.point(lut_r), theta_img.point(lut_g), theta_img.point(lut_b)))
-        drop_lo = theta_img.point(drop_lut).filter(ImageFilter.GaussianBlur(radius=1.5)) if use_spatial else None
-        return rgb_img, drop_lo
+        return lut_r, lut_g, lut_b, drop_lut
 
     def _slice_mask_strips(self, mask, s):
         w, h = mask.size
@@ -657,8 +739,7 @@ class AmbientGlowEngine:
         self._hwnds = [st.get("hwnd") for ov in overlays for st in ov.get("strip_wins", ()) if st.get("hwnd")]
 
     def _rebuild_strip_windows(self, ov, strip_px: int):
-        """Creates 4 ultra-fast perimeter strip overlay windows per display."""
-        self._dispose_strip_windows(ov)
+        """Creates 4 ultra-fast perimeter strip overlay windows per display (Rim)."""
         mon = ov["mon"]
         w, h = mon["w"], mon["h"]
         s = max(8, min(strip_px, w // 3, h // 3))
@@ -667,51 +748,64 @@ class AmbientGlowEngine:
         mid_h = max(1, h - 2 * s)
 
         specs = [
-            ("top",   mon["x"],         mon["y"],         w, s,     (0, 0, lw, sl),         (w, s)),
-            ("bot",   mon["x"],         mon["y"] + h - s, w, s,     (0, lh - sl, lw, lh),   (w, s)),
-            ("left",  mon["x"],         mon["y"] + s,     s, mid_h, (0, sl, sl, lh - sl),   (s, mid_h)),
-            ("right", mon["x"] + w - s, mon["y"] + s,     s, mid_h, (lw - sl, sl, lw, lh - sl), (s, mid_h)),
+            ("top",   0,     0,     w, s,     {"lbox": (0, 0, lw, sl),             "dst_wh": (w, s)}),
+            ("bot",   0,     h - s, w, s,     {"lbox": (0, lh - sl, lw, lh),       "dst_wh": (w, s)}),
+            ("left",  0,     s,     s, mid_h, {"lbox": (0, sl, sl, lh - sl),       "dst_wh": (s, mid_h)}),
+            ("right", w - s, s,     s, mid_h, {"lbox": (lw - sl, sl, lw, lh - sl), "dst_wh": (s, mid_h)}),
         ]
+        self._create_strip_windows(ov, specs)
+
+    def _create_strip_windows(self, ov, specs):
+        """Creates one click-through layered window per (tag, x, y, w, h, extra) spec,
+        with x / y relative to the monitor."""
+        self._dispose_strip_windows(ov)
+        mon = ov["mon"]
         strip_wins = []
-        if IS_WIN:
-            ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
-            for idx, (tag, wx, wy, ww, wh, lbox, dst_wh) in enumerate(specs):
+        ex_style = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE) if IS_WIN else 0
+        for idx, (tag, rx, ry, ww, wh, extra) in enumerate(specs):
+            wx, wy = mon["x"] + rx, mon["y"] + ry
+            hwnd = None
+            win_obj = None
+            if IS_WIN:
                 hwnd = user32.CreateWindowExW(
                     ex_style, _CLASS_NAME, f"SoulsLightsEdge_{mon['device']}_{tag}",
                     WS_POPUP | (WS_VISIBLE if ov["visible"] else 0),
                     wx, wy, ww, wh,
                     None, None, kernel32.GetModuleHandleW(None), None
                 )
-                if hwnd:
-                    strip_wins.append({
-                        "idx": idx,
-                        "hwnd": hwnd,
-                        "win": None,
-                        "x": wx,
-                        "y": wy,
-                        "surf": LayeredSurface(ww, wh),
-                        "lbox": lbox,
-                        "dst_wh": dst_wh,
-                    })
-        else:
-            for idx, (tag, wx, wy, ww, wh, lbox, dst_wh) in enumerate(specs):
+                if not hwnd:
+                    continue
+            else:
                 win_obj = MacOverlayWindow(wx, wy, ww, wh, role="glow", click_through=True)
                 if ov["visible"]:
                     win_obj.set_visible(True)
-                strip_wins.append({
-                    "idx": idx,
-                    "hwnd": None,
-                    "win": win_obj,
-                    "x": wx,
-                    "y": wy,
-                    "surf": LayeredSurface(ww, wh),
-                    "lbox": lbox,
-                    "dst_wh": dst_wh,
-                })
+            st = {"idx": idx, "hwnd": hwnd, "win": win_obj, "x": wx, "y": wy,
+                  "surf": LayeredSurface(ww, wh), "size": (ww, wh)}
+            st.update(extra)
+            strip_wins.append(st)
         ov["strip_wins"] = strip_wins
 
     def _prepare_overlay_strips(self, ov, thick_mode, glow_val, glow_style="Rim"):
         w, h = ov["mon"]["w"], ov["mon"]["h"]
+        if glow_style in ("Edges", "Corners", "Sides"):
+            rects, bl, sl_, th = self._build_soft_masks(w, h, glow_style, glow_val, thick_mode)
+            layout = (glow_style, tuple(rects))
+            if ov.get("layout") != layout or not ov["strip_wins"]:
+                specs = [(f"{glow_style.lower()}{i}", x, y, rw, rh, {"soft": True})
+                         for i, (x, y, rw, rh) in enumerate(rects)]
+                self._create_strip_windows(ov, specs)
+            for st in ov["strip_wins"]:
+                t_img = th[st["idx"]]
+                st["theta_full"] = t_img
+                pim = Image.new("P", t_img.size)
+                pim.frombytes(t_img.tobytes())
+                st["pal_img"] = pim
+            ov["layout"] = layout
+            ov["strip_px"] = -1
+            ov["base_strips"] = bl
+            ov["surge_strips"] = sl_
+            return
         mb, ms = self._build_alpha_masks(w, h, thick_mode, glow_val, glow_style)
         dpi_s = max(0.75, min(2.2, w / 1920.0))
         # Smallest perimeter inset that holds every lit pixel of the surge mask, so wide
@@ -725,11 +819,80 @@ class AmbientGlowEngine:
             else:
                 lo = mid + 1
         strip_px = max(int(36 * dpi_s), min(w // 3, h // 3, lo + 6))
-        if strip_px != ov["strip_px"] or not ov["strip_wins"]:
+        if strip_px != ov["strip_px"] or not ov["strip_wins"] or ov.get("layout") != "Rim":
             self._rebuild_strip_windows(ov, strip_px)
+        ov["layout"] = "Rim"
         ov["strip_px"] = strip_px
         ov["base_strips"] = self._slice_mask_strips(mb, strip_px)
         ov["surge_strips"] = self._slice_mask_strips(ms, strip_px)
+
+    # Water Drop / Neon Prism light a travelling part of the frame. For the shaped styles the
+    # rest only dims (never goes dark), so a corner or side does not blink out between passes.
+    _DROP_FLOOR = 0.50
+    _LUT_KERNEL = _gauss_kernel(3.0, 9)
+
+    def _upload_soft_strip(self, st, pal_bgr, pal_rgb, drop_lut, mask):
+        """Colours one shaped-style window from its angle map and writes it into its DIB."""
+        if drop_lut is not None:
+            mask = ImageChops.multiply(mask, st["theta_full"].point(drop_lut))
+        surf = st["surf"]
+        view = surf._pil_view() if IS_WIN and hasattr(surf, "_pil_view") else None
+        pim = st["pal_img"]
+        if view is not None:
+            # The DIB is premultiplied B, G, R, A: a masked paste of the colour onto cleared
+            # pixels premultiplies it exactly, in C.
+            pim.putpalette(pal_bgr)
+            src = pim.convert("RGBA")
+            ctypes.memset(surf.ppv_bits, 0, surf.width * surf.height * 4)
+            view.paste(src, (0, 0), mask)
+        else:
+            pim.putpalette(pal_rgb)
+            surf.upload_rgb_alpha(pim.convert("RGB"), mask)
+
+    def _render_overlay(self, ov, grad_mode, phase_rad, anim_time, anim_mode, balance, b_val, p_val, surge_mix):
+        """Colours every window of one display for this frame and writes it to its DIB."""
+        soft = ov.get("layout") != "Rim"
+        if soft:
+            import numpy as np
+            luts = self._color_luts(
+                self.curr_palette, grad_mode, phase_rad, anim_time, anim_mode, balance, b_val, p_val)
+            # Wide fields show every step of the angle tables as a radial seam, so the tables
+            # are smoothed round the circle first (about 4 degrees).
+            k = self._LUT_KERNEL
+            pad = len(k) // 2
+            sm = []
+            for lut in luts:
+                if lut is None:
+                    sm.append(None)
+                    continue
+                a = np.asarray(lut, dtype=np.float32)
+                a = np.convolve(np.concatenate((a[-pad:], a, a[:pad])), k, mode="valid")
+                sm.append(a)
+            lr, lg, lb, dl = sm
+            pal_bgr = np.clip(np.stack((lb, lg, lr), 1) + 0.5, 0, 255).astype(np.uint8).tobytes()
+            pal_rgb = np.clip(np.stack((lr, lg, lb), 1) + 0.5, 0, 255).astype(np.uint8).tobytes()
+            if dl is not None:
+                fl = self._DROP_FLOOR
+                dl = np.clip(255 * fl + dl * (1.0 - fl) + 0.5, 0, 255).astype(np.uint8).tolist()
+        else:
+            rgb_lo, drop_lo = self._build_color_frame(
+                ov["theta"], self.curr_palette,
+                grad_mode, phase_rad, anim_time, anim_mode, balance, b_val, p_val
+            )
+        bs = ov["base_strips"]
+        ss = ov["surge_strips"]
+        use_surge = (surge_mix > 0.02 and ss is not None)
+        for st in ov["strip_wins"]:
+            i_s = st["idx"]
+            mask_s = Image.blend(bs[i_s], ss[i_s], surge_mix) if use_surge else bs[i_s]
+            if soft:
+                self._upload_soft_strip(st, pal_bgr, pal_rgb, dl, mask_s)
+                continue
+            if drop_lo is not None:
+                d_strip = drop_lo.crop(st["lbox"]).resize(st["dst_wh"], Image.Resampling.BILINEAR)
+                mask_s = ImageChops.multiply(mask_s, d_strip)
+            rgb_s = rgb_lo.crop(st["lbox"]).resize(st["dst_wh"], Image.Resampling.BILINEAR)
+            st["surf"].upload_rgb_alpha(rgb_s, mask_s)
 
     def _create_overlay_windows(self, monitors):
         overlays = []
@@ -776,13 +939,14 @@ class AmbientGlowEngine:
             monitors = self._select_monitors()
             init_thick = self.thickness_mode
             init_glow = self.glow_intensity
+            init_style = self.glow_style
         overlays = self._create_overlay_windows(monitors)
         if not overlays:
             audio.dispose()
             self.running = False
             return
         for ov in overlays:
-            self._prepare_overlay_strips(ov, init_thick, init_glow)
+            self._prepare_overlay_strips(ov, init_thick, init_glow, init_style)
         self._sync_hwnd_cache(overlays)
 
         msg = wintypes.MSG() if IS_WIN else None
@@ -924,24 +1088,11 @@ class AmbientGlowEngine:
 
                 for ov in overlays:
                     if ov["base_strips"] is None:
-                        self._prepare_overlay_strips(ov, thick_mode, glow_val)
+                        self._prepare_overlay_strips(ov, thick_mode, glow_val, glow_style)
                         self._sync_hwnd_cache(overlays)
 
-                    rgb_lo, drop_lo = self._build_color_frame(
-                        ov["theta"], self.curr_palette,
-                        grad_mode, phase_rad, anim_time, anim_mode, balance, b_val, p_val
-                    )
-                    bs = ov["base_strips"]
-                    ss = ov["surge_strips"]
-                    use_surge = (surge_mix > 0.02 and ss is not None)
-                    for st in ov["strip_wins"]:
-                        i_s = st["idx"]
-                        mask_s = Image.blend(bs[i_s], ss[i_s], surge_mix) if use_surge else bs[i_s]
-                        if drop_lo is not None:
-                            d_strip = drop_lo.crop(st["lbox"]).resize(st["dst_wh"], Image.Resampling.BILINEAR)
-                            mask_s = ImageChops.multiply(mask_s, d_strip)
-                        rgb_s = rgb_lo.crop(st["lbox"]).resize(st["dst_wh"], Image.Resampling.BILINEAR)
-                        st["surf"].upload_rgb_alpha(rgb_s, mask_s)
+                    self._render_overlay(ov, grad_mode, phase_rad, anim_time, anim_mode, balance,
+                                         b_val, p_val, surge_mix)
 
             base_alpha = min(255, int(222 + min(1.0, (glow_val + e_boost * 0.45) / 2.5) * 33))
             if anim_mode == "Water Drop":

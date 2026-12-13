@@ -2308,8 +2308,8 @@ class UnifiedDashboard(ctk.CTk):
 
     _GLOW_STYLE_CARDS = (
         ("Rim", "A line of light", "running round the edge"),
-        ("Edges", "Light along", "every edge"),
-        ("Corners", "Out of the", "four corners"),
+        ("Edges", "Edge light with", "a soft inner glow"),
+        ("Corners", "Light brackets in", "the four corners"),
         ("Sides", "Smooth lines down", "both sides"),
     )
 
@@ -2328,18 +2328,39 @@ class UnifiedDashboard(ctk.CTk):
             fd.rounded_rectangle([tw // 2 - 7, -4, tw // 2 + 7, 5], radius=4, outline=255, width=2)
             field = ImageChops.lighter(field, field.filter(ImageFilter.GaussianBlur(2.2)))
         elif style == "Edges":
-            ring = Image.new("L", (tw, th), 255)
-            ImageDraw.Draw(ring).rounded_rectangle([7, 7, tw - 8, th - 8], radius=r, fill=0)
-            field = ring.filter(ImageFilter.GaussianBlur(5))
+            # Line round the edge with a soft inner glow
+            fd.rounded_rectangle([1, 1, tw - 2, th - 2], radius=r, outline=255, width=2)
+            ring = Image.new("L", (tw, th), 0)
+            ImageDraw.Draw(ring).rounded_rectangle([0, 0, tw - 1, th - 1], radius=r, outline=200, width=6)
+            field = ImageChops.lighter(field, ring.filter(ImageFilter.GaussianBlur(4)))
         elif style == "Corners":
-            rx, ry = int(tw * 0.17), int(th * 0.30)
+            # L-shaped brackets of light fading along the edges, with a glow in each corner
+            fd.rounded_rectangle([1, 1, tw - 2, th - 2], radius=r, outline=255, width=2)
+            fade = Image.new("L", (tw, th), 0)
+            fpx = fade.load()
+            arm = min(tw, th) * 0.62
+            for y in range(th):
+                for x in range(tw):
+                    rr = min(math.hypot(x - cx, y - cy) for cx, cy in ((0, 0), (tw, 0), (0, th), (tw, th)))
+                    fpx[x, y] = int(255 * math.exp(-(rr / arm) ** 1.6))
+            field = ImageChops.multiply(field, fade)
+            spot = Image.new("L", (tw, th), 0)
+            sd = ImageDraw.Draw(spot)
+            rs = int(min(tw, th) * 0.26)
             for cx, cy in ((0, 0), (tw, 0), (0, th), (tw, th)):
-                fd.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=255)
-            field = field.filter(ImageFilter.GaussianBlur(6))
+                sd.ellipse([cx - rs, cy - rs, cx + rs, cy + rs], fill=170)
+            field = ImageChops.lighter(field.filter(ImageFilter.GaussianBlur(0.6)),
+                                       spot.filter(ImageFilter.GaussianBlur(rs * 0.45)))
         else:
-            fd.rectangle([0, 0, 5, th], fill=255)
-            fd.rectangle([tw - 6, 0, tw, th], fill=255)
-            field = field.filter(ImageFilter.GaussianBlur(4.5))
+            # Lines down both sides, easing out at the top and bottom
+            for y in range(th):
+                t = min(1.0, min(y, th - 1 - y) / (th * 0.24))
+                v = int(255 * t * t * (3 - 2 * t))
+                fd.line([(0, y), (2, y)], fill=v)
+                fd.line([(tw - 3, y), (tw - 1, y)], fill=v)
+                fd.line([(3, y), (8, y)], fill=v * 2 // 5)
+                fd.line([(tw - 9, y), (tw - 4, y)], fill=v * 2 // 5)
+            field = ImageChops.lighter(field, field.filter(ImageFilter.GaussianBlur(3.5)))
         thumb = Image.new("RGBA", (tw, th), (20, 17, 26, 255))
         thumb = Image.composite(Image.new("RGBA", (tw, th), (*rgb, 255)), thumb, field)
         mask = _rounded_mask(tw, th, r)
