@@ -36,10 +36,10 @@ except Exception:  # pragma: no cover - standalone use
 # Slot 0 is the word being sung; the others wait above it. Measured from the reference frames.
 SLOTS = (
     (1.00, 0.00, 1.00, 0.00),
-    (0.55, -1.15, 0.95, 1.00),
-    (0.48, -1.53, 0.62, 0.90),
-    (0.45, -1.70, 0.36, 0.80),
-    (0.43, -1.80, 0.00, 0.75),
+    (0.55, -1.05, 0.95, 1.00),
+    (0.46, -1.65, 0.62, 0.90),
+    (0.38, -2.12, 0.36, 0.80),
+    (0.32, -2.50, 0.00, 0.75),
 )
 ARRIVE_SEC = 0.46        # one step of the stack toward the viewer
 LOOKAHEAD_SEC = 1.40     # upcoming words appear once they start within this window
@@ -164,6 +164,10 @@ class BloomScene:
         self._views = None
         self._parity = 0
         self._bg_bands = None
+        self._band_prev = None
+        self._prev_particle_boxes = []
+        self._force_full_bg = True
+        self._realize_cache = {}
 
     # ------------------------------------------------------------------ fonts
     def _resolve_font_spec(self):
@@ -599,12 +603,13 @@ class BloomScene:
         return layers, settled, streaks
 
     # ------------------------------------------------------------------ drawing
-    def _ops_for(self, layer, swap, W, H):
+    def _ops_for(self, layer, swap, W, H, base_text=(255, 255, 255)):
         """Resizes the masks one layer needs; returns paste ops (color, x, y, mask)."""
         kind, k, text, icon, Fk, sc, x, y, alpha, pink, e = layer
         word = self._word(text, icon, Fk, sync=True)
         ops = []
-        white = (255, 251, 251)
+        bt = tuple(int(c) for c in base_text[:3])
+        white = (255, 251, 251) if bt == (255, 255, 255) else bt
         hot = self._hot
 
         def col(c):
@@ -638,8 +643,7 @@ class BloomScene:
                 ops.append(("text", col(white), tx, ty, (word.mask, mw, mh), alpha * (1.0 - b)))
         return ops
 
-    @staticmethod
-    def _realize(op, W, H):
+    def _realize(self, op, W, H):
         """Turns an op into (color, x, y, mask) with only the on-screen part resized."""
         kind, color, x, y, (src, w, h), alpha = op
         if w <= 0 or h <= 0 or x >= W or y >= H or x + w <= 0 or y + h <= 0:
@@ -647,7 +651,18 @@ class BloomScene:
         vx0, vy0 = max(0, x), max(0, y)
         vx1, vy1 = min(W, x + w), min(H, y + h)
         if (vx0, vy0, vx1, vy1) == (x, y, x + w, y + h):
-            m = src if (w, h) == src.size else src.resize((w, h), Image.Resampling.BILINEAR)
+            if (w, h) == src.size:
+                m = src
+            else:
+                ck = (id(src), w, h)
+                hit = self._realize_cache.get(ck)
+                if hit is not None and hit[0] is src:
+                    m = hit[1]
+                else:
+                    m = src.resize((w, h), Image.Resampling.BILINEAR)
+                    if len(self._realize_cache) > 96:
+                        self._realize_cache.clear()
+                    self._realize_cache[ck] = (src, m)
         else:
             sx = src.width / w
             sy = src.height / h
@@ -698,13 +713,14 @@ class BloomScene:
             sprites[bucket] = hit
         return hit
 
-    def _draw_particles(self, img, t_song: float, anim_t: float, streaks, W, H, swap):
+    def _draw_particles(self, img, t_song: float, anim_t: float, streaks, W, H, swap, track_boxes=False):
         diag = math.hypot(W, H)
         vp = (W * 0.5, H * 0.565 + 0.26 * (HERO_FRAC * min(W, H)) - 1.75 * HERO_FRAC * min(W, H))
         dust = self._dust_sprites()
         tint = (255, 236, 246)
         col = (tint[2], tint[1], tint[0], 255) if swap else (*tint, 255)
         r_min, r_max = diag * 0.04, diag * 0.78
+        boxes = [] if track_boxes else None
         for i in range(DUST_COUNT):
             ang = _unit(i * 3 + 1) * math.tau
             speed = 0.020 + 0.040 * _unit(i * 3 + 2)
@@ -721,9 +737,15 @@ class BloomScene:
                 continue
             si = min(len(dust) - 1, int((0.25 + 0.75 * ph) * (1 + 3 * _unit(i * 11))))
             spr = dust[si]
-            img.paste(col, (int(px - spr.width / 2), int(py - spr.height / 2)), _faded(spr, a))
+            dx, dy = int(px - spr.width / 2), int(py - spr.height / 2)
+            img.paste(col, (dx, dy), _faded(spr, a))
+            if boxes is not None:
+                bx0, by0 = max(0, dx), max(0, dy)
+                bx1, by1 = min(W, dx + spr.width), min(H, dy + spr.height)
+                if bx1 > bx0 and by1 > by0:
+                    boxes.append((bx0, by0, bx1, by1))
         if not streaks:
-            return
+            return boxes
         sc_tint = _lerp_rgb((255, 255, 255), self._hot, 0.25)
         scol = (sc_tint[2], sc_tint[1], sc_tint[0], 255) if swap else (*sc_tint, 255)
         for j, age in streaks:
@@ -743,13 +765,20 @@ class BloomScene:
                 if a < 0.03:
                     continue
                 spr, head = self._streak_sprite(diag, int(round(ang_deg / 10.0)) % 36)
-                img.paste(scol, (int(hx - head[0]), int(hy - head[1])), _faded(spr, a, 12))
+                dx, dy = int(hx - head[0]), int(hy - head[1])
+                img.paste(scol, (dx, dy), _faded(spr, a, 12))
+                if boxes is not None:
+                    bx0, by0 = max(0, dx), max(0, dy)
+                    bx1, by1 = min(W, dx + spr.width), min(H, dy + spr.height)
+                    if bx1 > bx0 and by1 > by0:
+                        boxes.append((bx0, by0, bx1, by1))
+        return boxes
 
-    def _compose(self, target, bg, layers, swap, W, H):
+    def _compose(self, target, bg, layers, swap, W, H, base_text=(255, 255, 255)):
         """Draws background + layers into target (RGBA, W x H) using parallel bands."""
         raw_ops = []
         for layer in layers:
-            raw_ops.extend(self._ops_for(layer, swap, W, H))
+            raw_ops.extend(self._ops_for(layer, swap, W, H, base_text))
         if not raw_ops:
             target.paste(bg, (0, 0))
             return
@@ -810,24 +839,85 @@ class BloomScene:
             self._static_sig = None
         return self._views
 
-    def _compose_bands(self, bands, bg, layers, W, H):
+    def _compose_bands(self, bands, bg, layers, W, H, base_text=(255, 255, 255)):
         raw_ops = []
         for layer in layers:
-            raw_ops.extend(self._ops_for(layer, True, W, H))
+            raw_ops.extend(self._ops_for(layer, True, W, H, base_text))
         realized = list(self._frame_pool.map(lambda op: self._realize(op, W, H), raw_ops)) if raw_ops else []
         ops = [r for r in realized if r is not None]
         if self._bg_bands is None or len(self._bg_bands) != len(bands):
             self._bg_bands = [bg.crop((0, y0, W, y1)) for (_v, y0, y1) in bands]
+            self._band_prev = [None] * len(bands)
+            self._force_full_bg = True
 
-        def _band(i):
+        full_redraw = self._force_full_bg
+        self._force_full_bg = False
+
+        if full_redraw:
+            def _band(i):
+                v, y0, y1 = bands[i]
+                bh = y1 - y0
+                v.paste(self._bg_bands[i], (0, 0))
+                cur = None
+                for color, x, y, m in ops:
+                    if y >= y1 or y + m.height <= y0:
+                        continue
+                    v.paste(color, (x, y - y0), m)
+                    ox0 = max(0, x); oy0 = max(0, y - y0)
+                    ox1 = min(W, x + m.width); oy1 = min(bh, y - y0 + m.height)
+                    if ox1 > ox0 and oy1 > oy0:
+                        cur = (ox0, oy0, ox1, oy1) if cur is None else (
+                            min(cur[0], ox0), min(cur[1], oy0), max(cur[2], ox1), max(cur[3], oy1)
+                        )
+                self._band_prev[i] = cur
+            list(self._frame_pool.map(_band, range(len(bands))))
+            self._prev_particle_boxes = []
+            return
+
+        # Restore any dust/streak boxes outside the band word area from background
+        for rx0, ry0, rx1, ry1 in self._prev_particle_boxes:
+            for bi, (v, y0, y1) in enumerate(bands):
+                iy0, iy1 = max(y0, ry0), min(y1, ry1)
+                if iy1 > iy0:
+                    pb = self._band_prev[bi]
+                    ly0, ly1 = iy0 - y0, iy1 - y0
+                    if pb and pb[0] <= rx0 and pb[1] <= ly0 and pb[2] >= rx1 and pb[3] >= ly1:
+                        continue
+                    v.paste(self._bg_bands[bi].crop((rx0, ly0, rx1, ly1)), (rx0, ly0))
+        self._prev_particle_boxes = []
+
+        def _band_dirty(i):
             v, y0, y1 = bands[i]
-            v.paste(self._bg_bands[i], (0, 0))
-            for color, x, y, m in ops:
+            bh = y1 - y0
+            pb = self._band_prev[i]
+            b_ops = []
+            cur = None
+            for op in ops:
+                color, x, y, m = op
                 if y >= y1 or y + m.height <= y0:
                     continue
+                b_ops.append(op)
+                ox0 = max(0, x); oy0 = max(0, y - y0)
+                ox1 = min(W, x + m.width); oy1 = min(bh, y - y0 + m.height)
+                if ox1 > ox0 and oy1 > oy0:
+                    cur = (ox0, oy0, ox1, oy1) if cur is None else (
+                        min(cur[0], ox0), min(cur[1], oy0), max(cur[2], ox1), max(cur[3], oy1)
+                    )
+            if pb is None and cur is None:
+                return
+            if pb is not None and cur is not None:
+                ux0, uy0, ux1, uy1 = min(pb[0], cur[0]), min(pb[1], cur[1]), max(pb[2], cur[2]), max(pb[3], cur[3])
+            else:
+                ux0, uy0, ux1, uy1 = pb if pb is not None else cur
+            if (ux1 - ux0) * (uy1 - uy0) >= W * bh * 0.72:
+                v.paste(self._bg_bands[i], (0, 0))
+            else:
+                v.paste(self._bg_bands[i].crop((ux0, uy0, ux1, uy1)), (ux0, uy0))
+            for color, x, y, m in b_ops:
                 v.paste(color, (x, y - y0), m)
+            self._band_prev[i] = cur
 
-        list(self._frame_pool.map(_band, range(len(bands))))
+        list(self._frame_pool.map(_band_dirty, range(len(bands))))
 
     def _prefetch(self, seq, starts, t, base_px, W):
         k = bisect.bisect_right(starts, t) - 1
@@ -878,36 +968,39 @@ class BloomScene:
         return tuple((l[0], l[1], l[2], l[4], round(l[5], 4), int(round(l[6])), int(round(l[7])),
                       round(l[8], 3), round(l[9], 3), round(l[10], 3)) for l in layers)
 
-    def render_rgba(self, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale, beat=0.0):
+    def render_rgba(self, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale, beat=0.0, text_color=(255, 255, 255)):
         """Full frame in normal RGBA order (crossfades, macOS, previews)."""
         bg = self._ensure_background(W, H, album_art, accent, sec, swap=False)
         layers, _settled, streaks, _b = self.frame_layers(flat_words, t_song, title, artist, W, H, font_scale, beat)
         img = Image.new("RGBA", (W, H))
-        self._compose(img, bg, layers, False, W, H)
+        self._compose(img, bg, layers, False, W, H, base_text=text_color)
         self._draw_particles(img, t_song, anim_t, streaks, W, H, False)
         return img
 
-    def present(self, buf, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale, beat=0.0):
+    def present(self, buf, W, H, flat_words, t_song, anim_t, title, artist, album_art, accent, sec, font_scale, beat=0.0, text_color=(255, 255, 255)):
         """Draws one frame straight into the layered window's BGRA pixel memory (`buf`)."""
         view, bands = self.dib_views(buf, W, H)
         bg = self._ensure_background(W, H, album_art, accent, sec, swap=True)
         layers, settled, streaks, _b = self.frame_layers(flat_words, t_song, title, artist, W, H, font_scale, beat)
-        sig = (self._bg_key, self._sig(layers))
-        if settled and sig == self._static_sig and self._static_img is not None and self._static_swap:
-            # Nothing but slow dust moves: refresh at half rate and let the caller skip the push.
+        tcol = tuple(int(c) for c in text_color[:3])
+        sig = (self._bg_key, tcol, self._sig(layers))
+        if (settled and sig == self._static_sig and self._static_img is not None
+                and self._static_swap and not self._force_full_bg):
+            # Nothing but slow dust moves: refresh at half rate and restore only tiny dust boxes.
             self._parity ^= 1
             if self._parity:
                 return False
-            view.paste(self._static_img, (0, 0))
+            for rx0, ry0, rx1, ry1 in self._prev_particle_boxes:
+                view.paste(self._static_img.crop((rx0, ry0, rx1, ry1)), (rx0, ry0))
         else:
-            self._compose_bands(bands, bg, layers, W, H)
+            self._compose_bands(bands, bg, layers, W, H, base_text=tcol)
             if settled:
                 self._static_img = view.copy()
                 self._static_sig = sig
                 self._static_swap = True
             else:
                 self._static_sig = None
-        self._draw_particles(view, t_song, anim_t, streaks, W, H, True)
+        self._prev_particle_boxes = self._draw_particles(view, t_song, anim_t, streaks, W, H, True, track_boxes=True) or []
         return True
 
     def snapshot_from_view(self, view):
@@ -921,3 +1014,6 @@ class BloomScene:
     def reset(self):
         self._static_sig = None
         self._static_img = None
+        self._force_full_bg = True
+        self._prev_particle_boxes = []
+        self._band_prev = None

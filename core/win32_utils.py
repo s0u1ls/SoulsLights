@@ -10,6 +10,10 @@ gdi32 = ctypes.windll.gdi32
 ole32 = ctypes.windll.ole32
 kernel32 = ctypes.windll.kernel32
 winmm = ctypes.windll.winmm
+try:
+    dwmapi = ctypes.windll.dwmapi
+except Exception:
+    dwmapi = None
 
 _timer_lock = threading.Lock()
 _timer_refs = 0
@@ -118,6 +122,17 @@ class GUID(ctypes.Structure):
         ("Data4", ctypes.c_ubyte * 8),
     ]
 
+
+class PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("hdc", wintypes.HDC),
+        ("fErase", wintypes.BOOL),
+        ("rcPaint", RECT),
+        ("fRestore", wintypes.BOOL),
+        ("fIncUpdate", wintypes.BOOL),
+        ("rgbReserved", ctypes.c_ubyte * 32),
+    ]
+
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 MONITORENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM)
 
@@ -207,6 +222,28 @@ user32.ReleaseCapture.restype = wintypes.BOOL
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFOEXW)]
 user32.GetMonitorInfoW.restype = wintypes.BOOL
 
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
+
+user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+user32.BeginPaint.restype = wintypes.HDC
+
+user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+user32.EndPaint.restype = wintypes.BOOL
+
+if dwmapi is not None:
+    dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
 user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(RECT), MONITORENUMPROC, wintypes.LPARAM]
 user32.EnumDisplayMonitors.restype = wintypes.BOOL
 
@@ -277,12 +314,17 @@ SRCCOPY = 0x00CC0020
 HALFTONE = 4
 
 WM_CLOSE = 0x0010
+WM_PAINT = 0x000F
+WM_ERASEBKGND = 0x0014
 WM_LBUTTONDOWN = 0x0201
 WM_NCLBUTTONDOWN = 0x00A1
 WM_MOVE = 0x0003
 HTCAPTION = 2
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
+GW_HWNDNEXT = 2
+GW_HWNDPREV = 3
+DWMWA_CLOAKED = 14
 
 
 def get_monitors():
@@ -317,18 +359,46 @@ def get_monitors():
     return monitors
 
 
+_SHELL_AND_SWITCHER_CLASSES = frozenset((
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    "XamlExplorerHostIslandWindow", "XamlExplorerHostIslandWindow_WASDK",
+    "TaskSwitcherWnd", "MultitaskingViewFrame", "ForegroundStaging",
+    "TopLevelWindowForOverflowXamlIsland", "Windows.UI.Core.CoreWindow",
+    "CEF-OSC-WIDGET", "EdgeUiInputTopWndClass", "ThumbnailDeviceHelperWnd",
+    "LockScreenController", "IME", "MSCTFIME UI",
+))
+
+
+def is_window_cloaked(hwnd) -> bool:
+    if not hwnd or dwmapi is None:
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        return hr == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
+def _hwnd_class(hwnd) -> str:
+    cls_buf = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, cls_buf, 128)
+    return cls_buf.value
+
+
 def is_foreground_fullscreen(mon, ignore_hwnds=None):
-    """Checks if a non-shell foreground window covers the given monitor entirely."""
+    """Checks if a non-shell foreground app covers the given monitor entirely.
+    Excludes Alt+Tab / task-switching / input / cloaked shell windows."""
     fg = user32.GetForegroundWindow()
     if not fg:
         return False
     if ignore_hwnds and fg in ignore_hwnds:
         return False
-
-    cls_buf = ctypes.create_unicode_buffer(128)
-    user32.GetClassNameW(fg, cls_buf, 128)
-    cls_name = cls_buf.value
-    if cls_name in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+    if not user32.IsWindowVisible(fg) or user32.IsIconic(fg):
+        return False
+    if _hwnd_class(fg) in _SHELL_AND_SWITCHER_CLASSES:
+        return False
+    if is_window_cloaked(fg):
         return False
 
     rect = RECT()
@@ -341,6 +411,163 @@ def is_foreground_fullscreen(mon, ignore_hwnds=None):
         and rect.right >= mon["x"] + mon["w"]
         and rect.bottom >= mon["y"] + mon["h"]
     )
+
+
+def _desktop_host_hwnd():
+    """Returns Progman (or the WorkerW holding desktop icons) so desktop overlays stay above wallpaper."""
+    pm = user32.FindWindowW("Progman", "Program Manager")
+    if pm and user32.IsWindowVisible(pm):
+        return pm
+    h = user32.FindWindowExW(None, None, "WorkerW", None)
+    while h:
+        if user32.IsWindowVisible(h) and user32.FindWindowExW(h, None, "SHELLDLL_DefView", None):
+            return h
+        h = user32.FindWindowExW(None, h, "WorkerW", None)
+    return pm
+
+
+def _is_normal_app_window(hwnd, own_set):
+    """True for real visible non-topmost user windows we must stay underneath."""
+    if not hwnd or hwnd in own_set:
+        return False
+    if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return False
+    ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    if ex & WS_EX_TOPMOST:
+        return False
+    if _hwnd_class(hwnd) in _SHELL_AND_SWITCHER_CLASSES:
+        return False
+    if is_window_cloaked(hwnd):
+        return False
+    r = RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+        return False
+    return (r.right - r.left) > 2 and (r.bottom - r.top) > 2 and r.left > -16000
+
+
+def _scan_desktop_z(desktop_h, lyrics_hwnd, bd_set, own_set):
+    """Walks bottom-to-top from desktop_h skipping invisible/IME/topmost windows.
+    Returns (order_list, lowest_app) where order_list records relative Z order of
+    desktop_h / visible backdrops / lyrics_hwnd / lowest_app."""
+    start = desktop_h or (next(iter(bd_set), None) if bd_set else lyrics_hwnd)
+    if not start:
+        return [], None
+    order = []
+    if desktop_h:
+        order.append(("desk", desktop_h))
+    lowest_app = None
+    h = start
+    for _ in range(450):
+        h = user32.GetWindow(h, GW_HWNDPREV)
+        if not h:
+            break
+        if h in bd_set and user32.IsWindowVisible(h):
+            order.append(("bd", h))
+        elif h == lyrics_hwnd and user32.IsWindowVisible(h):
+            order.append(("lyr", h))
+        elif lowest_app is None and _is_normal_app_window(h, own_set):
+            lowest_app = h
+            order.append(("app", h))
+    return order, lowest_app
+
+
+def sync_desktop_overlay_z(lyrics_hwnd, backdrop_hwnds=None, want_topmost=False, force=False):
+    """Places lyrics directly above visible backdrops and below all real desktop apps,
+    never latching onto invisible IME/cloaked/Alt+Tab windows or dropping behind wallpaper."""
+    if not lyrics_hwnd:
+        return
+    try:
+        cur_ex = user32.GetWindowLongPtrW(lyrics_hwnd, GWL_EXSTYLE)
+        is_cur_top = bool(cur_ex & WS_EX_TOPMOST)
+        if want_topmost != is_cur_top:
+            nxt_ex = (cur_ex | WS_EX_TOPMOST) if want_topmost else (cur_ex & ~WS_EX_TOPMOST)
+            user32.SetWindowLongPtrW(lyrics_hwnd, GWL_EXSTYLE, nxt_ex)
+        frame_flag = SWP_FRAMECHANGED if (want_topmost != is_cur_top) else 0
+
+        if want_topmost:
+            if force or not is_cur_top:
+                user32.SetWindowPos(
+                    lyrics_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | frame_flag,
+                )
+            return
+
+        vis_bds = [h for h in (backdrop_hwnds or ()) if h and user32.IsWindowVisible(h)]
+        bd_set = set(vis_bds)
+        own_set = bd_set | {lyrics_hwnd}
+        desk = _desktop_host_hwnd()
+        order, lowest_app = _scan_desktop_z(desk, lyrics_hwnd, bd_set, own_set)
+
+        lyr_vis = bool(user32.IsWindowVisible(lyrics_hwnd))
+        tags = [k for (k, _h) in order]
+        # Check if already cleanly ordered: [desk] -> all [bd] -> [lyr] -> [app]
+        lyr_pos = next((i for i, k in enumerate(tags) if k == "lyr"), -1)
+        app_pos = next((i for i, k in enumerate(tags) if k == "app"), len(tags))
+        bd_positions = [i for i, k in enumerate(tags) if k == "bd"]
+        already_ok = (
+            (not force)
+            and (not frame_flag)
+            and (not lyr_vis or lyr_pos >= 0)
+            and len(bd_positions) == len(vis_bds)
+            and all(p < lyr_pos for p in bd_positions)
+            and (not lyr_vis or lyr_pos < app_pos)
+        )
+        if already_ok:
+            return
+
+        if lowest_app:
+            user32.SetWindowPos(
+                lyrics_hwnd, lowest_app, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | frame_flag,
+            )
+            prev = lyrics_hwnd
+            for bd in vis_bds:
+                user32.SetWindowPos(bd, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                prev = bd
+        else:
+            user32.SetWindowPos(
+                lyrics_hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | frame_flag,
+            )
+            prev = lyrics_hwnd
+            for bd in vis_bds:
+                user32.SetWindowPos(bd, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                prev = bd
+    except Exception:
+        pass
+
+
+def ensure_backdrop_below_desktop(bd_hwnds, lyrics_hwnd=None, exclude_hwnds=None):
+    """Keeps visible backdrop windows below lyrics & real apps and above wallpaper without redundant SetWindowPos."""
+    vis_bds = [h for h in (bd_hwnds or ()) if h and user32.IsWindowVisible(h)]
+    if not vis_bds:
+        return
+    try:
+        bd_set = set(vis_bds)
+        own_set = set(exclude_hwnds or ()) | bd_set
+        if lyrics_hwnd:
+            own_set.add(lyrics_hwnd)
+        desk = _desktop_host_hwnd()
+        order, lowest_app = _scan_desktop_z(desk, lyrics_hwnd, bd_set, own_set)
+        tags = [k for (k, _h) in order]
+        bd_positions = [i for i, k in enumerate(tags) if k == "bd"]
+        lyr_pos = next((i for i, k in enumerate(tags) if k == "lyr"), len(tags))
+        app_pos = next((i for i, k in enumerate(tags) if k == "app"), len(tags))
+        top_limit = min(lyr_pos, app_pos)
+        if len(bd_positions) == len(vis_bds) and all(p < top_limit for p in bd_positions):
+            return
+        anchor = (
+            lyrics_hwnd
+            if (lyrics_hwnd and user32.IsWindowVisible(lyrics_hwnd)
+                and not (user32.GetWindowLongPtrW(lyrics_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            else (lowest_app or HWND_BOTTOM)
+        )
+        prev = anchor
+        for bd in vis_bds:
+            user32.SetWindowPos(bd, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            prev = bd
+    except Exception:
+        pass
 
 
 class LayeredSurface:
@@ -461,6 +688,21 @@ class LayeredSurface:
         raw = sub_img.tobytes("raw", "BGRa")
         conv = Image.frombuffer("RGBA", sub_img.size, raw, "raw", "RGBA", 0, 1)
         view.paste(conv, (cx0, cy0))
+
+    def upload_bgra_patch(self, patch_sw, x: int, y: int, clear_rect=None):
+        """Directly pastes an already-swapped premultiplied BGRA PIL image into the DIB."""
+        if not self.ppv_bits or not self.ppv_bits.value:
+            return
+        view = self._pil_view()
+        if view is None:
+            return
+        if clear_rect:
+            cx0 = max(0, clear_rect[0]); cy0 = max(0, clear_rect[1])
+            cx1 = min(self.width, clear_rect[2]); cy1 = min(self.height, clear_rect[3])
+            if cx1 > cx0 and cy1 > cy0:
+                view.paste((0, 0, 0, 0), (cx0, cy0, cx1, cy1))
+        if patch_sw is not None:
+            view.paste(patch_sw, (int(x), int(y)))
 
     def upload_edge_strips(self, rgb_lo, m_top, m_bot, m_left, m_right, strip_px: int, drop_lo=None):
         """Fast path for rim overlays: updates only the 4 outer border strips into the DIB."""

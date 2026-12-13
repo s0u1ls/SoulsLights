@@ -263,13 +263,13 @@ if IS_WIN:
     import ctypes
     from ctypes import wintypes
     from core.win32_utils import (
-        user32, kernel32, is_foreground_fullscreen,
-        ScaledBlitSurface, SystemAudioMeter, WNDCLASSEXW,
+        user32, kernel32, gdi32, is_foreground_fullscreen,
+        ScaledBlitSurface, SystemAudioMeter, WNDCLASSEXW, WNDPROC, PAINTSTRUCT,
         enable_high_res_timer, disable_high_res_timer,
         WS_POPUP, WS_VISIBLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
         WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE,
         HWND_TOP, HWND_BOTTOM, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, WM_CLOSE
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, WM_CLOSE, WM_PAINT, WM_ERASEBKGND
     )
 else:
     from core.mac_utils import (
@@ -282,16 +282,42 @@ else:
 
 _CLASS_NAME = "SoulsLightsAlbumBackdrop"
 _class_registered = False
+_OV_BY_HWND = {}
+_BACKDROP_WNDPROC_REF = None
+
+
+def _backdrop_wnd_proc(hwnd, msg, wp, lp):
+    if msg == WM_ERASEBKGND:
+        return 1
+    if msg == WM_PAINT:
+        ps = PAINTSTRUCT()
+        hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+        try:
+            ov = _OV_BY_HWND.get(int(hwnd))
+            if ov and hdc:
+                surf = ov.get("surf")
+                mon = ov.get("mon")
+                if surf is not None and mon and surf.hdc_mem:
+                    gdi32.SetStretchBltMode(hdc, 4)
+                    gdi32.StretchBlt(
+                        hdc, 0, 0, int(mon["w"]), int(mon["h"]),
+                        surf.hdc_mem, 0, 0, surf.width, surf.height, 0x00CC0020
+                    )
+        finally:
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+        return 0
+    return user32.DefWindowProcW(hwnd, msg, wp, lp)
 
 
 def _register_class():
     if not IS_WIN:
         return
-    global _class_registered
+    global _class_registered, _BACKDROP_WNDPROC_REF
     if not _class_registered:
+        _BACKDROP_WNDPROC_REF = WNDPROC(_backdrop_wnd_proc)
         wc = WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wc.lpfnWndProc = ctypes.cast(user32.DefWindowProcW, ctypes.c_void_p).value
+        wc.lpfnWndProc = ctypes.cast(_BACKDROP_WNDPROC_REF, ctypes.c_void_p).value
         wc.hInstance = kernel32.GetModuleHandleW(None)
         wc.lpszClassName = _CLASS_NAME
         user32.RegisterClassExW(ctypes.byref(wc))
@@ -319,33 +345,40 @@ def _tune_blob_rgb(rgb, lum_mul: float, sat_boost: float = 1.18):
 
 def _make_radial_blob(w: int, h: int, rgb: tuple, power: float = 1.85) -> Image.Image:
     """Pre-bakes a velvety radial-falloff luminous blob sprite once per track."""
-    # Draw analytical super-smooth falloff directly at target sprite size
-    buf = bytearray(w * h * 3)
-    cx = w * 0.5
-    cy = h * 0.5
-    inv_rx = 1.0 / max(1.0, cx)
-    inv_ry = 1.0 / max(1.0, cy)
-    rr, gg, bb = rgb
-    pos = 0
-    for y in range(h):
-        dy = (y + 0.5 - cy) * inv_ry
-        dy2 = dy * dy
-        for x in range(w):
-            dx = (x + 0.5 - cx) * inv_rx
-            d2 = dx * dx + dy2
-            if d2 >= 1.0:
-                buf[pos] = 0
-                buf[pos + 1] = 0
-                buf[pos + 2] = 0
-            else:
-                k = (1.0 - math.sqrt(d2)) ** power
-                # Smooth cosine shoulder right at core
-                k = min(1.0, k * 1.18)
-                buf[pos] = int(rr * k)
-                buf[pos + 1] = int(gg * k)
-                buf[pos + 2] = int(bb * k)
-            pos += 3
-    return Image.frombytes("RGB", (w, h), bytes(buf))
+    try:
+        import numpy as np
+        cx = w * 0.5
+        cy = h * 0.5
+        dy = (np.arange(h, dtype=np.float32) + 0.5 - cy) / max(1.0, cy)
+        dx = (np.arange(w, dtype=np.float32) + 0.5 - cx) / max(1.0, cx)
+        d2 = dy[:, None] * dy[:, None] + dx[None, :] * dx[None, :]
+        inside = d2 < 1.0
+        k = np.zeros((h, w), dtype=np.float32)
+        k[inside] = np.minimum(1.0, ((1.0 - np.sqrt(d2[inside])) ** power) * 1.18)
+        col = np.array(rgb, dtype=np.float32)
+        out = np.clip(k[:, :, None] * col[None, None, :], 0, 255).astype(np.uint8)
+        return Image.frombytes("RGB", (w, h), out.tobytes())
+    except Exception:
+        buf = bytearray(w * h * 3)
+        cx = w * 0.5
+        cy = h * 0.5
+        inv_rx = 1.0 / max(1.0, cx)
+        inv_ry = 1.0 / max(1.0, cy)
+        rr, gg, bb = rgb
+        pos = 0
+        for y in range(h):
+            dy = (y + 0.5 - cy) * inv_ry
+            dy2 = dy * dy
+            for x in range(w):
+                dx = (x + 0.5 - cx) * inv_rx
+                d2 = dx * dx + dy2
+                if d2 < 1.0:
+                    k = min(1.0, ((1.0 - math.sqrt(d2)) ** power) * 1.18)
+                    buf[pos] = int(rr * k)
+                    buf[pos + 1] = int(gg * k)
+                    buf[pos + 2] = int(bb * k)
+                pos += 3
+        return Image.frombytes("RGB", (w, h), bytes(buf))
 
 
 class AlbumBackdropEngine:
@@ -391,6 +424,7 @@ class AlbumBackdropEngine:
         self._mv_gen = 0
         self._mv_decoder = None
         self._mv_frame = None
+        self._mv_last_dec_t = 0.0
         self._mv_frame_lock = threading.Lock()
         self._mv_dir = os.path.join(get_app_data_dir(), "mv_cache")
 
@@ -399,6 +433,9 @@ class AlbumBackdropEngine:
         self._last_rendered_frame = None
         self._xfer_u = 1.0
         self._vinyl_disc = None
+        self._vinyl_outer = None
+        self._vinyl_label = None
+        self._vinyl_spindle = None
         self._vinyl_sheen = self._build_vinyl_sheen()
         self._vinyl_angle = 0.0
         self._vinyl_omega = 0.0
@@ -987,25 +1024,28 @@ class AlbumBackdropEngine:
         blob_lum = max(0.52, min(1.0, 0.38 + darkness * 1.15))
         rgb1 = _tune_blob_rgb(c1, blob_lum, 1.52)
         rgb2 = _tune_blob_rgb(c2, blob_lum * 0.96, 1.54)
-        self._blob_1 = _make_radial_blob(388, 336, rgb1, power=1.58)
-        self._blob_2 = _make_radial_blob(372, 372, rgb2, power=1.62)
+        # Store target size alongside half-res smooth radial sprite (4x faster resize, identical gradient)
+        self._blob_1_sz = (388, 336)
+        self._blob_2_sz = (372, 372)
+        self._blob_1 = _make_radial_blob(194, 168, rgb1, power=1.58)
+        self._blob_2 = _make_radial_blob(186, 186, rgb2, power=1.62)
         # Subtle edge light-leak sprite for full-cover album scenes
         leak_rgb = _tune_blob_rgb(c1, max(0.14, min(0.42, darkness * 0.48)), 1.25)
-        self._reel_leak = _make_radial_blob(420, 280, leak_rgb, power=2.3)
+        self._reel_leak_sz = (420, 280)
+        self._reel_leak = _make_radial_blob(210, 140, leak_rgb, power=2.3).resize((420, 280), Image.Resampling.BILINEAR)
 
-        # Realistic Spinning Vinyl LP disc with grooved concentric rings & circular album center label
+        # Realistic Spinning Vinyl LP disc: static radially-symmetric outer LP body + grooves + shadow,
+        # separated from the rotating circular center label so only the 162x162 label rotates per frame.
         v_sz = 468
-        vinyl = Image.new("RGBA", (v_sz, v_sz), (0, 0, 0, 0))
-        vd = ImageDraw.Draw(vinyl)
+        outer = Image.new("RGBA", (v_sz, v_sz), (0, 0, 0, 0))
+        vd = ImageDraw.Draw(outer)
         vc = v_sz // 2
         outer_r = 222
-        # Soft drop shadow halo + deep vinyl body
         vd.ellipse([vc - outer_r - 6, vc - outer_r - 3, vc + outer_r + 6, vc + outer_r + 9], fill=(0, 0, 0, 125))
         vd.ellipse([vc - outer_r, vc - outer_r, vc + outer_r, vc + outer_r], fill=(14, 15, 20, 255), outline=(65, 70, 86, 220), width=3)
         for rg in range(92, outer_r - 8, 5):
             g_col = (28, 30, 38, 210) if (rg % 10 == 0) else (20, 21, 28, 175)
             vd.ellipse([vc - rg, vc - rg, vc + rg, vc + rg], outline=g_col, width=1)
-        # Accent rim lead-in groove & center album art label
         vd.ellipse([vc - 87, vc - 87, vc + 87, vc + 87], fill=(22, 24, 30, 255), outline=(*rgb1, 210), width=3)
         lbl_sz = 162
         if thumb_img is not None:
@@ -1021,12 +1061,15 @@ class AlbumBackdropEngine:
             lbl = Image.new("RGBA", (lbl_sz, lbl_sz), (*rgb1, 255))
         lbl_mask = Image.new("L", (lbl_sz, lbl_sz), 0)
         ImageDraw.Draw(lbl_mask).ellipse([0, 0, lbl_sz - 1, lbl_sz - 1], fill=255)
-        vinyl.paste(lbl, (vc - lbl_sz // 2, vc - lbl_sz // 2), lbl_mask)
-        vd = ImageDraw.Draw(vinyl)
-        # Center silver spindle ring & hole
-        vd.ellipse([vc - 16, vc - 16, vc + 16, vc + 16], fill=(225, 232, 244, 240), outline=(24, 26, 34, 255), width=3)
-        vd.ellipse([vc - 7, vc - 7, vc + 7, vc + 7], fill=(8, 9, 14, 255))
-        self._vinyl_disc = vinyl
+        lbl.putalpha(lbl_mask)
+        spindle = Image.new("RGBA", (36, 36), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(spindle)
+        sd.ellipse([2, 2, 34, 34], fill=(225, 232, 244, 240), outline=(24, 26, 34, 255), width=3)
+        sd.ellipse([11, 11, 25, 25], fill=(8, 9, 14, 255))
+        self._vinyl_outer = outer
+        self._vinyl_label = lbl
+        self._vinyl_spindle = spindle
+        self._vinyl_disc = outer
 
     def _create_windows(self, monitors, mode_str):
         overlays = []
@@ -1045,13 +1088,15 @@ class AlbumBackdropEngine:
                     user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
                     user32.SetWindowPos(hwnd, z_anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                     surf = ScaledBlitSurface(self.SRC_W, self.SRC_H)
-                    overlays.append({
+                    ov = {
                         "mon": mon,
                         "hwnd": hwnd,
                         "win": None,
                         "surf": surf,
                         "visible": False,
-                    })
+                    }
+                    _OV_BY_HWND[int(hwnd)] = ov
+                    overlays.append(ov)
                     hwnds.append(hwnd)
         else:
             role = "cinema" if mode_str == "Cinema Stage" else "desktop"
@@ -1070,6 +1115,11 @@ class AlbumBackdropEngine:
 
     def _destroy_windows(self, overlays):
         for ov in overlays:
+            try:
+                if ov.get("hwnd"):
+                    _OV_BY_HWND.pop(int(ov["hwnd"]), None)
+            except Exception:
+                pass
             try:
                 ov["surf"].dispose()
             except Exception:
@@ -1092,16 +1142,31 @@ class AlbumBackdropEngine:
         fr = ImageEnhance.Color(fr).enhance(1.16)
         return self._apply_post_fx(fr, mv=True)
 
+    def _screen_patch(self, scene, patch, cx: int, cy: int):
+        """Screen-blends a sprite only inside its overlapping rectangle (avoids full-frame fills)."""
+        pw, ph = patch.size
+        bx, by = cx - pw // 2, cy - ph // 2
+        x0 = max(0, bx); y0 = max(0, by)
+        x1 = min(self.SRC_W, bx + pw); y1 = min(self.SRC_H, by + ph)
+        if x1 <= x0 or y1 <= y0:
+            return
+        sub = patch if (x0 == bx and y0 == by and x1 == bx + pw and y1 == by + ph) else patch.crop(
+            (x0 - bx, y0 - by, x1 - bx, y1 - by)
+        )
+        scene.paste(ImageChops.screen(scene.crop((x0, y0, x1, y1)), sub), (x0, y0))
+
     def _render_anim_frame(self, t_anim: float, peak: float = 0.0, bloom: float = 0.0, style: str = "2-Blob Aura", darkness: float = 0.34, blur_r: float = 7.5, parallax_x: float = 0.0, parallax_y: float = 0.0, parallax_depth: float = 0.35):
         """Composites 2 fluid blobs, the Lyrics Cutout scene, or a live Music Video behind lyrics."""
         if style == "Music Video":
             mv_raw = None
+            now_mv = time.perf_counter()
             with self._mv_frame_lock:
                 if self._mv_decoder is not None:
-                    if self._is_playing or self._mv_frame is None:
+                    if (self._is_playing and (now_mv - self._mv_last_dec_t) >= 0.032) or self._mv_frame is None:
                         fr = self._mv_decoder.next_frame()
                         if fr is not None:
                             self._mv_frame = fr
+                            self._mv_last_dec_t = now_mv
                     mv_raw = self._mv_frame
             if mv_raw is not None:
                 return self._process_mv_frame(mv_raw, bloom, darkness, blur_r)
@@ -1113,54 +1178,63 @@ class AlbumBackdropEngine:
             scene = self._base_bg.copy()
             if self._blob_1 is not None:
                 scale_v = 1.05 + min(0.14, bloom * 0.14)
-                b_w = int(self._blob_1.width * scale_v)
-                b_h = int(self._blob_1.height * scale_v)
-                b_spr = self._blob_1.resize((b_w, b_h), Image.Resampling.BILINEAR)
-                self._tmp_a.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
-                self._tmp_a.paste(b_spr, (self.SRC_W // 2 - b_w // 2, self.SRC_H // 2 - b_h // 2))
-                scene = ImageChops.screen(scene, self._tmp_a)
-            if self._vinyl_disc is not None:
-                deg = -math.degrees(self._vinyl_angle) % 360.0
-                rot_disc = self._vinyl_disc.rotate(deg, resample=Image.Resampling.BICUBIC)
-                rgba_sc = scene.convert("RGBA")
-                vx0 = (self.SRC_W - rot_disc.width) // 2 - int(parallax_x * parallax_depth * self.SRC_W * 0.012)
-                vy0 = (self.SRC_H - rot_disc.height) // 2 - int(parallax_y * parallax_depth * self.SRC_H * 0.012)
-                rgba_sc.alpha_composite(rot_disc, (vx0, vy0))
-                if self._vinyl_sheen is not None:
-                    # Static key-light reflection; tilts a few degrees with parallax so it
-                    # feels like light sitting on the grooves rather than painted on.
-                    rgba_sc.alpha_composite(self._vinyl_sheen_for(parallax_x * parallax_depth * 14.0), (vx0, vy0))
-                # Articulated tonearm: lifts on its cue, swings over the groove, then lowers (reverse on pause)
-                td = ImageDraw.Draw(rgba_sc)
-                piv_x = vx0 + rot_disc.width - 20
-                piv_y = vy0 + 32
-                arm_h = self._tonearm_height()
-                arm_ang = math.radians(118.0 + 18.0 * self._tonearm_swing())
-                len_arm = 168.0 + 3.0 * arm_h  # lifted arm sits closer to the viewer
-                hx = piv_x + math.cos(arm_ang) * len_arm
-                hy = piv_y + math.sin(arm_ang) * len_arm
-                # Contact shadow: tight when resting on the record, wider and fainter when raised
-                sh_dx = 3.0 + 9.0 * arm_h
-                sh_dy = 4.0 + 12.0 * arm_h
-                sh_a = int(110 - 55 * arm_h)
-                sx, sy = hx + sh_dx, hy + sh_dy
-                td.line([(piv_x + 2, piv_y + 3), (sx, sy)], fill=(0, 0, 0, sh_a), width=6)
-                td.rounded_rectangle([sx - 7, sy - 5, sx + 7, sy + 9], radius=3, fill=(0, 0, 0, sh_a))
-                td.ellipse([piv_x - 12, piv_y - 12, piv_x + 12, piv_y + 12], fill=(42, 46, 58, 240), outline=(215, 222, 238, 190), width=2)
-                td.line([(piv_x, piv_y), (hx, hy)], fill=(215, 222, 236, 230), width=4)
-                td.line([(piv_x, piv_y), (hx, hy)], fill=(255, 255, 255, int(200 + 40 * arm_h)), width=1)
-                hs = 6.0 + 1.2 * arm_h
-                td.rounded_rectangle([hx - hs, hy - 4 - arm_h, hx + hs, hy + 8 + arm_h], radius=2, fill=(32, 36, 46, 250), outline=(235, 240, 250, 220), width=1)
-                scene = rgba_sc.convert("RGB")
+                bw0, bh0 = getattr(self, "_blob_1_sz", self._blob_1.size)
+                b_spr = self._blob_1.resize((int(bw0 * scale_v), int(bh0 * scale_v)), Image.Resampling.BILINEAR)
+                self._screen_patch(scene, b_spr, self.SRC_W // 2, self.SRC_H // 2)
+            if self._vinyl_outer is not None:
+                vw, vh = self._vinyl_outer.size
+                vx0 = (self.SRC_W - vw) // 2 - int(parallax_x * parallax_depth * self.SRC_W * 0.012)
+                vy0 = (self.SRC_H - vh) // 2 - int(parallax_y * parallax_depth * self.SRC_H * 0.012)
+                rx0 = max(0, vx0 - 8)
+                ry0 = max(0, vy0 - 8)
+                rx1 = min(self.SRC_W, vx0 + vw + 24)
+                ry1 = min(self.SRC_H, vy0 + vh + 24)
+                if rx1 > rx0 and ry1 > ry0:
+                    roi = scene.crop((rx0, ry0, rx1, ry1)).convert("RGBA")
+                    ox = vx0 - rx0
+                    oy = vy0 - ry0
+                    roi.alpha_composite(self._vinyl_outer, (ox, oy))
+                    if self._vinyl_label is not None:
+                        deg = -math.degrees(self._vinyl_angle) % 360.0
+                        rot_lbl = self._vinyl_label.rotate(deg, resample=Image.Resampling.BICUBIC)
+                        lx = ox + (vw - rot_lbl.width) // 2
+                        ly = oy + (vh - rot_lbl.height) // 2
+                        roi.alpha_composite(rot_lbl, (lx, ly))
+                    if self._vinyl_spindle is not None:
+                        sx_p = ox + (vw - self._vinyl_spindle.width) // 2
+                        sy_p = oy + (vh - self._vinyl_spindle.height) // 2
+                        roi.alpha_composite(self._vinyl_spindle, (sx_p, sy_p))
+                    if self._vinyl_sheen is not None:
+                        roi.alpha_composite(self._vinyl_sheen_for(parallax_x * parallax_depth * 14.0), (ox, oy))
+                    td = ImageDraw.Draw(roi)
+                    piv_x = ox + vw - 20
+                    piv_y = oy + 32
+                    arm_h = self._tonearm_height()
+                    arm_ang = math.radians(118.0 + 18.0 * self._tonearm_swing())
+                    len_arm = 168.0 + 3.0 * arm_h
+                    hx = piv_x + math.cos(arm_ang) * len_arm
+                    hy = piv_y + math.sin(arm_ang) * len_arm
+                    sh_dx = 3.0 + 9.0 * arm_h
+                    sh_dy = 4.0 + 12.0 * arm_h
+                    sh_a = int(110 - 55 * arm_h)
+                    sx, sy = hx + sh_dx, hy + sh_dy
+                    td.line([(piv_x + 2, piv_y + 3), (sx, sy)], fill=(0, 0, 0, sh_a), width=6)
+                    td.rounded_rectangle([sx - 7, sy - 5, sx + 7, sy + 9], radius=3, fill=(0, 0, 0, sh_a))
+                    td.ellipse([piv_x - 12, piv_y - 12, piv_x + 12, piv_y + 12], fill=(42, 46, 58, 240), outline=(215, 222, 238, 190), width=2)
+                    td.line([(piv_x, piv_y), (hx, hy)], fill=(215, 222, 236, 230), width=4)
+                    td.line([(piv_x, piv_y), (hx, hy)], fill=(255, 255, 255, int(200 + 40 * arm_h)), width=1)
+                    hs = 6.0 + 1.2 * arm_h
+                    td.rounded_rectangle([hx - hs, hy - 4 - arm_h, hx + hs, hy + 8 + arm_h], radius=2, fill=(32, 36, 46, 250), outline=(235, 240, 250, 220), width=1)
+                    scene.paste(roi.convert("RGB"), (rx0, ry0))
             return self._apply_post_fx(scene)
 
         is_reel = (style in ("Lyrics Cutout", "Music Video"))
+        need_cover_base = (is_reel or self._blob_base is None)
 
-        # Animate the album cover with a slow pan and beat-reactive zoom.
-        if self._cover_src is not None:
+        # Animate the album cover with a slow pan and beat-reactive zoom (only when used).
+        if need_cover_base and self._cover_src is not None:
             cw, ch = self._cover_src.size
             if is_reel:
-                # 6-second smooth ping-pong loop cadence like a Spotify Canvas video reel
                 loop_u = 0.5 - 0.5 * math.cos(t_anim * 1.05)
                 zoom_k = 0.93 - 0.11 * loop_u - min(0.05, bloom * 0.05)
                 win_w = max(360, min(cw - 4, int(self.SRC_W * zoom_k)))
@@ -1191,36 +1265,30 @@ class AlbumBackdropEngine:
             base = self._base_bg
 
         if is_reel:
-            # Subtle drifting light-leak sweep, NO 2 blobs (grain is added in _apply_post_fx)
-            scene = base
+            scene = base.copy() if (base is self._base_bg) else base
             if self._reel_leak is not None:
                 lx = int(self.SRC_W * (0.5 + 0.45 * math.sin(t_anim * 0.42)))
                 ly = int(self.SRC_H * (0.18 + 0.64 * (0.5 + 0.5 * math.cos(t_anim * 0.31))))
-                self._tmp_a.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
-                self._tmp_a.paste(self._reel_leak, (lx - self._reel_leak.width // 2, ly - self._reel_leak.height // 2))
-                scene = ImageChops.screen(scene, self._tmp_a)
-            # Lyrics Cutout keeps the cover at full strength: the lyrics overlay lays a black sheet
-            # over it and the lyric letters are punched through, so they show the cover itself.
+                self._screen_patch(scene, self._reel_leak, lx, ly)
             return self._apply_post_fx(scene)
 
         if self._blob_1 is None or self._blob_2 is None:
             return self._apply_post_fx(base)
 
-        # 2-Blob Aura renders twin glowing plasma globes over deep velvet bokeh.
         blob_bg = self._blob_base if self._blob_base is not None else base
         scale1 = 0.96 + 0.12 * math.sin(t_anim * 0.55) + min(0.14, bloom * 0.14)
         scale2 = 0.96 + 0.12 * math.cos(t_anim * 0.47 + 1.1) + min(0.14, bloom * 0.14)
 
-        b1_w = max(220, int(self._blob_1.width * scale1))
-        b1_h = max(200, int(self._blob_1.height * scale1))
-        b2_w = max(220, int(self._blob_2.width * scale2))
-        b2_h = max(200, int(self._blob_2.height * scale2))
+        b1w0, b1h0 = getattr(self, "_blob_1_sz", self._blob_1.size)
+        b2w0, b2h0 = getattr(self, "_blob_2_sz", self._blob_2.size)
+        b1_w = max(220, int(b1w0 * scale1))
+        b1_h = max(200, int(b1h0 * scale1))
+        b2_w = max(220, int(b2w0 * scale2))
+        b2_h = max(200, int(b2h0 * scale2))
 
         b1 = self._blob_1.resize((b1_w, b1_h), Image.Resampling.BILINEAR)
         b2 = self._blob_2.resize((b2_w, b2_h), Image.Resampling.BILINEAR)
 
-        # Sweeping figure-8 opposing paths so the 2 plasma globes command the dark stage
-        # Far layer: the globes drift slightly against the cursor (lyrics move with it)
         par_dx = -parallax_x * parallax_depth * self.SRC_W * 0.016
         par_dy = -parallax_y * parallax_depth * self.SRC_H * 0.016
         cx1 = int(self.SRC_W * (0.24 + 0.14 * math.sin(t_anim * 0.42)) + par_dx)
@@ -1228,14 +1296,9 @@ class AlbumBackdropEngine:
         cx2 = int(self.SRC_W * (0.76 - 0.14 * math.sin(t_anim * 0.42)) + par_dx)
         cy2 = int(self.SRC_H * (0.62 - 0.24 * math.cos(t_anim * 0.31)) + par_dy)
 
-        self._tmp_a.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
-        self._tmp_a.paste(b1, (cx1 - b1_w // 2, cy1 - b1_h // 2))
-
-        self._tmp_b.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
-        self._tmp_b.paste(b2, (cx2 - b2_w // 2, cy2 - b2_h // 2))
-
-        scene = ImageChops.screen(blob_bg, self._tmp_a)
-        scene = ImageChops.screen(scene, self._tmp_b)
+        scene = blob_bg.copy()
+        self._screen_patch(scene, b1, cx1, cy1)
+        self._screen_patch(scene, b2, cx2, cy2)
         return self._apply_post_fx(scene)
 
     def _run_loop(self):
@@ -1275,6 +1338,7 @@ class AlbumBackdropEngine:
         target_dt = 1.0 / 60.0
         next_frame = last_t + target_dt
         dark_bg = Image.new("RGB", (self.SRC_W, self.SRC_H), (0, 0, 0))
+        was_covered = False
 
         try:
             while self.running:
@@ -1286,12 +1350,24 @@ class AlbumBackdropEngine:
 
                 now = time.perf_counter()
                 if getattr(self, "covered", False) and not self._dirty_monitors:
-                    # An opaque full-screen lyric style (Bloom, Karaoke) hides the backdrop
-                    # completely: skip drawing it until it can be seen again.
+                    # Hide backdrop cleanly while opaque full-screen styles (Bloom, Karaoke) cover it
+                    # so Alt+Tab / DWM invalidation never flashes a stale backdrop frame.
+                    for ov in overlays:
+                        if ov["visible"]:
+                            ov["visible"] = False
+                            if IS_WIN and ov.get("hwnd"):
+                                user32.ShowWindow(ov["hwnd"], SW_HIDE)
+                            elif ov.get("win"):
+                                ov["win"].set_visible(False)
+                    was_covered = True
                     last_t = now
-                    time.sleep(0.1)
+                    time.sleep(0.08)
                     next_frame = time.perf_counter() + target_dt
                     continue
+                if was_covered:
+                    was_covered = False
+                    mode_dirty = True
+
                 dt = max(0.004, min(0.08, now - last_t))
                 last_t = now
 

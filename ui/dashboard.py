@@ -62,6 +62,7 @@ STYLE_CATALOG = [
     ("Web", "Motion scenes", "Each line spins into an orbital spiderweb around a silver spider.", (42, 26, 14), (176, 96, 36)),
     ("Constellation", "Motion scenes", "Full-line random starfield connected by glowing shooting stars.", (24, 20, 64), (92, 72, 146)),
     ("Bloom", "Kinetic type", "The sung word glows large over the blurred album cover, the next words waiting above; each new word rushes past you.", (40, 16, 70), (236, 64, 110)),
+    ("Book", "Motion scenes", "The line is printed inside a page of a novel and a highlighter sweeps through it as it is sung; each new line whips to a new page.", (64, 60, 40), (226, 196, 40)),
     ("Karaoke", "Kinetic type", "Black-weight poster line on blurred album colour, active word lit with a caret.", (58, 12, 40), (232, 92, 150)),
     ("Native Design", "Phone screens", "Lyrics arrive live as a clean iOS message thread.", (12, 46, 84), (48, 118, 176)),
 ]
@@ -632,6 +633,51 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
         img.alpha_composite(layer)
         d = ImageDraw.Draw(img)
         d.text((cx, y_word), "die", font=_load_font("segoeuib.ttf", big_px), fill=(255, 251, 251, 250), anchor="ms")
+
+    elif style_name == "Book":
+        # A zoomed page of serif prose with the lyric set bold mid-row under a highlighter.
+        if radius:
+            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=(250, 248, 243, 255))
+        else:
+            d.rectangle([0, 0, w, h], fill=(250, 248, 243, 255))
+        pitch = h / 6.2
+        f_body = _load_font("georgia.ttf", max(6, int(pitch * 0.74)))
+        f_lyr = _load_font("seguibl.ttf", max(6, int(pitch * 0.77)))
+        ink = (86, 96, 30, 255)
+        body = (96, 102, 66, 255)
+        rows = ["ken away. In the morning they carried the chairs",
+                "long time nothing was heard except the turning",
+                "ver. By the close of the summer the small shop",
+                None,
+                "the following day the letter remained where it",
+                "west. Most of those who came by the eastern road",
+                "bank of clouds. It was on the third evening"]
+        base0 = h * 0.52 + pitch * 0.2 - 3 * pitch
+        for i, row in enumerate(rows):
+            y = int(base0 + i * pitch)
+            if row is not None:
+                d.text((-int(pitch * 0.4), y), row, font=f_body, fill=body, anchor="ls")
+                continue
+            pre = "lded the first time. "
+            d.text((-int(pitch * 0.4), y), pre, font=f_body, fill=body, anchor="ls")
+            lx = -int(pitch * 0.4) + int(f_body.getlength(pre))
+            lyr = "In my heart, I know you"
+            full = f_lyr.getlength(lyr)
+            prog = 0.55 if t_phase <= 0 else (0.15 + 0.85 * ((t_phase * 0.35) % 1.0))
+            mw = max(int(pitch * 0.3), int(full * prog))
+            d.rounded_rectangle([lx - 1, int(y - pitch * 0.62), lx + mw, int(y + pitch * 0.2)],
+                                radius=int(pitch * 0.3), fill=(244, 210, 20, 255))
+            d.text((lx, y), lyr, font=f_lyr, fill=ink, anchor="ls")
+            hl = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(hl).text((lx, y), lyr, font=f_lyr, fill=255, anchor="ls")
+            clip = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(clip).rectangle([lx - 1, 0, lx + mw - int(pitch * 0.05), h], fill=255)
+            img.paste((214, 250, 40, 255), (0, 0), ImageChops.multiply(hl, clip))
+            d.text((lx + int(full + pitch * 0.25), y), "In the", font=f_body, fill=body, anchor="ls")
+        if radius:
+            mask = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+            img.putalpha(Image.composite(img.getchannel("A"), mask, mask))
 
     elif style_name == "Karaoke":
         if radius:

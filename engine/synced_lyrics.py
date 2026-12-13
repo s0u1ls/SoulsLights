@@ -29,20 +29,21 @@ from core.platform_utils import (
     needs_complex_shaping, font_is_bold, shape_measure_text, shape_render_mask
 )
 from engine.bloom_style import BloomScene
+from engine.book_style import BookScene
 
 if IS_WIN:
     import ctypes
     from ctypes import wintypes
     from core.win32_utils import (
         user32, kernel32, LayeredSurface, SystemAudioMeter,
-        is_foreground_fullscreen,
+        is_foreground_fullscreen, sync_desktop_overlay_z,
         enable_high_res_timer, disable_high_res_timer,
         WNDCLASSEXW, WNDPROC, RECT,
         WS_POPUP, WS_VISIBLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_NOACTIVATE,
         GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED,
-        HWND_TOPMOST, HWND_BOTTOM, WM_CLOSE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, HTCAPTION
+        HWND_TOPMOST, HWND_BOTTOM, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN, HTCAPTION
     )
 else:
     from core.mac_utils import (
@@ -1786,6 +1787,22 @@ class SyncedLyricsOverlay:
             self._bloom_scene = scene
         return scene
 
+    def _book(self) -> BookScene:
+        scene = getattr(self, "_book_scene", None)
+        if scene is None:
+            def _fallback(size_px, text):
+                try:
+                    base = scene._font("sans", size_px)
+                    need = {ch for ch in text if ord(ch) >= 128 and not ch.isspace()}
+                    if all(self._font_has_char(base, ch) for ch in need):
+                        return None
+                    return self._safe_font(self._get_font("bold", size_px), text)
+                except Exception:
+                    return None
+            scene = BookScene(fallback_font=_fallback, log=self.fetcher._log)
+            self._book_scene = scene
+        return scene
+
     def _upload_frame(self, surf, frame):
         """Pushes only the frame's content box into the window memory (last frame's box is
         cleared first, so nothing stale survives). Converting every pixel of a mostly-empty
@@ -1865,16 +1882,10 @@ class SyncedLyricsOverlay:
         return bytes(occ)
 
     def _upload_tiles(self, surf, frame, occ=None):
-        """Pushes only the 96px tiles that hold pixels this frame (and clears the ones that held
-        pixels last frame). Scattered full-screen styles like Constellation cover a big box but
-        only a fraction of its area, and converting pixels is the expensive part."""
+        """Pushes only the dirty 64px tiles (directly into DIB view to minimize per-tile wrapper cost)."""
         W, H = frame.size
         T = self._TILE
         cols, rows = (W + T - 1) // T, (H + T - 1) // T
-        # Pad the alpha plane to whole tiles (crop past the edge pads with zeros), then one value
-        # per tile: non-zero means the tile holds something.
-        # Threshold before each averaging step so a single faint pixel (a tiny star) still marks
-        # its tile: 8x8 blocks first, then 12x12 blocks of those (96 = 8 * 12).
         if occ is None:
             lit = _NONZERO_LUT
             occ = (frame.getchannel("A").crop((0, 0, cols * T, rows * T)).point(lit).reduce(8)
@@ -1884,28 +1895,38 @@ class SyncedLyricsOverlay:
             if self._prev_dirty_rect:
                 surf.upload_rect_rgba(None, None, prev_rect=self._prev_dirty_rect)
             prev = bytes(len(occ))
+        view = surf._pil_view() if hasattr(surf, "_pil_view") else None
         for r in range(rows):
             y0, y1 = r * T, min(H, (r + 1) * T)
+            base = r * cols
             run_kind, run_start = None, 0
             for c in range(cols + 1):
                 if c < cols:
-                    i = r * cols + c
+                    i = base + c
                     kind = "push" if occ[i] else ("clear" if prev[i] else None)
                 else:
                     kind = None
                 if kind != run_kind:
                     if run_kind is not None:
                         x0, x1 = run_start * T, min(W, c * T)
-                        if run_kind == "push":
-                            surf.upload_rect_rgba(frame.crop((x0, y0, x1, y1)), (x0, y0, x1, y1))
+                        if view is not None:
+                            if run_kind == "push":
+                                sub = frame.crop((x0, y0, x1, y1))
+                                raw = sub.tobytes("raw", "BGRa")
+                                view.paste(Image.frombuffer("RGBA", sub.size, raw, "raw", "RGBA", 0, 1), (x0, y0))
+                            else:
+                                view.paste((0, 0, 0, 0), (x0, y0, x1, y1))
                         else:
-                            surf.upload_rect_rgba(None, None, prev_rect=(x0, y0, x1, y1))
+                            if run_kind == "push":
+                                surf.upload_rect_rgba(frame.crop((x0, y0, x1, y1)), (x0, y0, x1, y1))
+                            else:
+                                surf.upload_rect_rgba(None, None, prev_rect=(x0, y0, x1, y1))
                     run_kind, run_start = kind, c
         self._tile_occ = occ
         self._prev_dirty_rect = (0, 0, W, H)
 
     def _is_fullscreen_style(self, style_name: str) -> bool:
-        return style_name in ("Constellation", "Bloom", "Karaoke") or (
+        return style_name in ("Constellation", "Bloom", "Karaoke", "Book") or (
             getattr(self.backdrop_engine, "backdrop_style", "") == "Lyrics Cutout"
         )
 
@@ -2226,6 +2247,21 @@ class SyncedLyricsOverlay:
             return image
         amount = min(0.70, flash * 0.70)
         shift = 2 if flash >= 0.7 else 1
+        W, H = image.size
+        if image.mode == "RGBA":
+            bb = image.getbbox(alpha_only=True)
+            if bb is None:
+                return image
+            if (bb[2] - bb[0]) * (bb[3] - bb[1]) < W * H * 0.55:
+                x0 = max(0, bb[0] - shift); y0 = max(0, bb[1])
+                x1 = min(W, bb[2] + shift); y1 = min(H, bb[3])
+                sub = image.crop((x0, y0, x1, y1))
+                red, green, blue, alpha = sub.split()
+                split = Image.merge("RGBA", (ImageChops.offset(red, shift, 0), green,
+                                             ImageChops.offset(blue, -shift, 0), alpha))
+                out = image.copy()
+                out.paste(Image.blend(sub, split, amount), (x0, y0))
+                return out
         red, green, blue, alpha = image.split()
         split = Image.merge("RGBA", (ImageChops.offset(red, shift, 0), green,
                                       ImageChops.offset(blue, -shift, 0), alpha))
@@ -2277,15 +2313,30 @@ class SyncedLyricsOverlay:
     def _apply_parallax(self, image, offset_x: int, offset_y: int):
         if not offset_x and not offset_y:
             return image
-        alpha = image.getchannel("A")
-        fill = image.getpixel((0, 0)) if alpha.getextrema()[0] >= 255 else (0, 0, 0, 0)
-        return image.transform(
-            image.size,
-            Image.Transform.AFFINE,
-            (1, 0, -offset_x, 0, 1, -offset_y),
-            resample=Image.Resampling.BILINEAR,
-            fillcolor=fill,
-        )
+        W, H = image.size
+        ox, oy = int(offset_x), int(offset_y)
+        if abs(ox) >= W or abs(oy) >= H:
+            return image
+        bb = image.getbbox(alpha_only=True) if image.mode == "RGBA" else (0, 0, W, H)
+        if bb is None:
+            return image
+        # Opaque full-screen frames fill exposed edge with corner color; sparse frames fill transparent.
+        is_opaque = (image.getpixel((0, 0))[3] >= 255 and bb == (0, 0, W, H)) if image.mode == "RGBA" else False
+        fill = image.getpixel((0, 0)) if is_opaque else (0, 0, 0, 0)
+        if is_opaque:
+            out = Image.new(image.mode, (W, H), fill)
+            sx0 = max(0, -ox); sy0 = max(0, -oy)
+            sx1 = min(W, W - ox); sy1 = min(H, H - oy)
+            if sx1 > sx0 and sy1 > sy0:
+                out.paste(image.crop((sx0, sy0, sx1, sy1)), (max(0, ox), max(0, oy)))
+            return out
+        # Sparse transparent frame: shift only non-empty bounding box cleanly (zero full-frame copy/warp!)
+        sx0 = max(bb[0], -ox); sy0 = max(bb[1], -oy)
+        sx1 = min(bb[2], W - ox); sy1 = min(bb[3], H - oy)
+        out = Image.new(image.mode, (W, H), (0, 0, 0, 0))
+        if sx1 > sx0 and sy1 > sy0:
+            out.paste(image.crop((sx0, sy0, sx1, sy1)), (sx0 + ox, sy0 + oy))
+        return out
 
     def reset_position(self):
         self.snap_position("Center")
@@ -2323,7 +2374,7 @@ class SyncedLyricsOverlay:
         bd_mode = self._backdrop_mode()
         if bd_mode == "Cinema Stage":
             return "cinema"
-        if st in ("Constellation", "Bloom", "Karaoke"):
+        if st in ("Constellation", "Bloom", "Karaoke", "Book"):
             return "desktop_lyrics"
         return "lyrics"
 
@@ -2344,47 +2395,10 @@ class SyncedLyricsOverlay:
         if not self.hwnd:
             return
         try:
-            want_top = (bd_mode == "Cinema Stage")
-            cur_ex = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
-            is_cur_top = bool(cur_ex & WS_EX_TOPMOST)
-            if want_top != is_cur_top:
-                nxt_ex = (cur_ex | WS_EX_TOPMOST) if want_top else (cur_ex & ~WS_EX_TOPMOST)
-                user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, nxt_ex)
-            if want_top:
-                if not is_cur_top:
-                    user32.SetWindowPos(
-                        self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    )
-                return
-
             bd_hwnds = [
                 h for h in list(getattr(self.backdrop_engine, "_hwnds", []) or []) if h
             ] if self.backdrop_engine else []
-            if bd_hwnds:
-                # Place lyrics atomically right ABOVE the backdrop window (GW_HWNDPREV=3)
-                # so lyrics NEVER drop behind the opaque backdrop even for 1 microsecond.
-                bd0 = bd_hwnds[0]
-                above_bd = user32.GetWindow(bd0, 3)
-                if above_bd != self.hwnd:
-                    anchor = above_bd if above_bd else HWND_BOTTOM
-                    user32.SetWindowPos(
-                        self.hwnd, anchor, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (SWP_FRAMECHANGED if is_cur_top else 0),
-                    )
-                    if not above_bd:
-                        user32.SetWindowPos(
-                            bd0, self.hwnd, 0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        )
-            else:
-                fg = user32.GetForegroundWindow()
-                if is_cur_top or getattr(self, "_last_z_fg", None) != fg:
-                    self._last_z_fg = fg
-                    user32.SetWindowPos(
-                        self.hwnd, HWND_BOTTOM, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (SWP_FRAMECHANGED if is_cur_top else 0),
-                    )
+            sync_desktop_overlay_z(self.hwnd, bd_hwnds, want_topmost=(bd_mode == "Cinema Stage"))
         except Exception:
             pass
 
@@ -2530,6 +2544,8 @@ class SyncedLyricsOverlay:
             return
 
         def _wnd_proc(hwnd, msg, wp, lp):
+            if msg == WM_ERASEBKGND:
+                return 1
             if msg == WM_LBUTTONDOWN and not self.click_through and not self._is_fullscreen_style(self.style):
                 user32.ReleaseCapture()
                 user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
@@ -2962,6 +2978,13 @@ class SyncedLyricsOverlay:
                             user32.ShowWindow(self.hwnd, SW_HIDE if hide_const else SW_SHOWNOACTIVATE)
                             if not hide_const:
                                 self._sync_desktop_z_order(style)
+                                last_render_sig = None
+                                self._opaque_state = None
+                                self._tile_occ = None
+                                self._prev_dirty_rect = None
+                                self._kara_dib_bg_id = None
+                                if style == "Bloom":
+                                    self._bloom().reset()
                 if win_hidden_fs:
                     time.sleep(0.08)
                     next_frame = time.perf_counter() + target_dt
@@ -2972,7 +2995,7 @@ class SyncedLyricsOverlay:
                     # Bloom / Karaoke paint an opaque full screen, so the backdrop behind them
                     # can rest (the edge glow stays: it sits above).
                     self.backdrop_engine.covered = bool(
-                        curr_is_fs and style in ("Bloom", "Karaoke") and status != "Idle"
+                        curr_is_fs and style in ("Bloom", "Karaoke", "Book") and status != "Idle"
                         and title and title not in _NO_MEDIA_TITLES and overlay_alpha > 250
                         and getattr(self.backdrop_engine, "backdrop_style", "") != "Lyrics Cutout")
 
@@ -3033,7 +3056,12 @@ class SyncedLyricsOverlay:
                 album_art = info.get("thumbnail_img") if self.media_mon else None
                 scene_key = self._scene_key(status, title, artist, lyrics_snap, idx, in_interlude, l_status_snap, album_art)
                 if scene_key != last_scene_key:
-                    if last_scene_key is not None and last_presented is not None:
+                    # Book's page runs straight through gaps (it has its own page changes),
+                    # so a gap starting or ending is not a scene change there.
+                    book_cont = (style == "Book" and last_scene_key is not None
+                                 and scene_key[0] in ("lyrics", "gap") and last_scene_key[0] in ("lyrics", "gap")
+                                 and scene_key[1:] == last_scene_key[1:])
+                    if last_scene_key is not None and last_presented is not None and not book_cont:
                         xfade_from = self._snapshot_presented(last_presented)
                         xfade_t0 = now_loop
                     last_scene_key = scene_key
@@ -3080,6 +3108,7 @@ class SyncedLyricsOverlay:
                         # frame is already transparent outside the current composition, so
                         # replace the DIB contents atomically for this style.
                         self._upload_frame(surf, sub_img)
+                        self._kara_dib_bg_id = None
                         last_presented = (sub_img, 0, 0)
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
                     elif (IS_WIN and style == "Bloom" and curr_is_fs and xfade_from is None
@@ -3091,14 +3120,53 @@ class SyncedLyricsOverlay:
                         drew = self._bloom().present(
                             buf, self.OVERLAY_W, self.OVERLAY_H, flat_snap if lyrics_snap else [],
                             eff_pos, anim_t, title, artist, album_art, eff_acc, eff_sec, self.font_scale,
-                            beat=(self._audio_bloom if is_playing else 0.0))
+                            beat=(self._audio_bloom if is_playing else 0.0), text_color=text_col)
                         self._bloom_view_ref = self._bloom().dib_views(buf, self.OVERLAY_W, self.OVERLAY_H)[0]
                         last_presented = ("bloom", 0, 0)
                         self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
                         self._opaque_state = None
                         self._tile_occ = None
+                        self._kara_dib_bg_id = None
                         if drew:
                             surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
+                    elif (IS_WIN and style == "Book" and curr_is_fs and xfade_from is None
+                          and status != "Idle" and title and title not in _NO_MEDIA_TITLES
+                          and getattr(self.backdrop_engine, "backdrop_style", "") != "Lyrics Cutout"
+                          and surf.pixel_buffer() is not None):
+                        # Book inks each page once and copies it straight into the window's pixels.
+                        buf = surf.pixel_buffer()
+                        self._book().present(
+                            buf, self.OVERLAY_W, self.OVERLAY_H, flat_snap if lyrics_snap else [],
+                            eff_pos, anim_t, title, artist, album_art, eff_acc, eff_sec, self.font_scale,
+                            text_color=text_col)
+                        self._book_view_ref = self._book().dib_views(buf, self.OVERLAY_W, self.OVERLAY_H)[0]
+                        last_presented = ("book", 0, 0)
+                        self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
+                        self._opaque_state = None
+                        self._tile_occ = None
+                        self._kara_dib_bg_id = None
+                        surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
+                    elif (IS_WIN and style == "Karaoke" and curr_is_fs and xfade_from is None
+                          and status != "Idle" and title and title not in _NO_MEDIA_TITLES
+                          and lyrics_snap and idx >= 0 and not in_interlude
+                          and getattr(self.backdrop_engine, "backdrop_style", "") != "Lyrics Cutout"
+                          and surf._pil_view() is not None):
+                        w_u_k = 0.0
+                        w_list_k = lyrics_snap[idx].get("words", [])
+                        if w_list_k and 0 <= w_idx < len(w_list_k):
+                            cw_k = w_list_k[w_idx]
+                            w_u_k = max(0.0, min(1.0, (eff_pos - cw_k["start"]) / max(0.12, cw_k["end"] - cw_k["start"])))
+                        self._present_karaoke_dib(
+                            surf, w_list_k, w_idx, w_u_k, anim_t, eff_acc, eff_sec, text_col,
+                            album_art=album_art,
+                            px_dx=int(round(self._parallax_x * parallax_depth * 14)) if parallax_on else 0,
+                            px_dy=int(round(self._parallax_y * parallax_depth * 14)) if parallax_on else 0,
+                        )
+                        last_presented = ("karaoke_dib", 0, 0)
+                        self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
+                        self._opaque_state = None
+                        self._tile_occ = None
+                        surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
                     elif xfade_from is None and (not curr_is_fs) and ct and style in ("Fisheye", "Fisheye Visual") and lyrics_snap and idx >= 0 and flat_snap and not in_interlude:
                         w_u_f = 0.0
                         w_list = lyrics_snap[idx].get("words", [])
@@ -3119,6 +3187,7 @@ class SyncedLyricsOverlay:
                         surf.upload_rect_rgba(warped, drect, prev_rect=self._prev_dirty_rect)
                         self._opaque_state = None
                         self._tile_occ = None
+                        self._kara_dib_bg_id = None
                         last_presented = (warped, ox, oy)
                         self._prev_dirty_rect = drect
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
@@ -3129,7 +3198,9 @@ class SyncedLyricsOverlay:
                             status, title, artist, eff_acc, eff_sec, text_col, ct,
                             album_art=album_art
                         )
-                        frame = self._apply_beat_chromatic(frame)
+                        if style != "Book":
+                            # an RGB split would fringe every line of the printed page
+                            frame = self._apply_beat_chromatic(frame)
                         frame = self._apply_parallax(
                             frame,
                             int(round(self._parallax_x * parallax_depth * 14)),
@@ -3138,6 +3209,7 @@ class SyncedLyricsOverlay:
                         if xfade_from is not None:
                             frame = self._crossfade_frames(xfade_from, frame, xfade_u)
                         self._upload_frame(surf, frame)
+                        self._kara_dib_bg_id = None
                         last_presented = (frame, 0, 0)
                         surf.present(pres_target, win_x, win_y, master_alpha=int(overlay_alpha))
 
@@ -3497,13 +3569,15 @@ class SyncedLyricsOverlay:
         else:
             self._shimmer_palette = [_lerp_color(c, t, 0.12) for c, t in zip(cur, target)]
 
-    def _shimmer_strip(self, width: int, anim_t: float, tone: float = 0.0):
+    def _shimmer_strip(self, width: int, anim_t: float, tone: float = 0.0, swap: bool = False):
         """One RGB row: a looping album-colour gradient with a soft white sheen sweeping left to right."""
         pal = getattr(self, "_shimmer_palette", None) or [(236, 72, 153), (139, 92, 246), (255, 180, 220)]
         if tone > 0.0:
             pal = [_lerp_color(c, (255, 255, 255), tone) for c in pal]
         elif tone < 0.0:
             pal = [_lerp_color(c, (0, 0, 0), -tone) for c in pal]
+        if swap:
+            pal = [(c[2], c[1], c[0]) for c in pal]
         n = len(pal)
         w = max(1, int(width))
         period = max(90.0, w * 1.15)
@@ -3513,20 +3587,37 @@ class SyncedLyricsOverlay:
         bx = ((anim_t % sweep) / sweep) * (w + band_w * 4.0) - band_w * 2.0
         sheen = (255, 255, 255) if tone >= 0.0 else _lerp_color(pal[0], (255, 255, 255), 0.55)
         inv_bw = 1.0 / band_w
-        row = bytearray(w * 3)
-        for x in range(w):
+        try:
+            import numpy as np
+            x = np.arange(w, dtype=np.float32)
             p = ((x / period + drift) % 1.0) * n
-            i0 = int(p)
+            i0 = p.astype(np.int32)
             f = p - i0
             f = f * f * (3.0 - 2.0 * f)
-            c0, c1 = pal[i0 % n], pal[(i0 + 1) % n]
+            pal_arr = np.asarray(pal, dtype=np.float32)
+            c0 = pal_arr[i0 % n]
+            c1 = pal_arr[(i0 + 1) % n]
+            v = c0 + (c1 - c0) * f[:, None]
             dx = (x - bx) * inv_bw
-            k = math.exp(-dx * dx) * 0.78 if -3.5 < dx < 3.5 else 0.0
-            o = x * 3
-            for ch in range(3):
-                v = c0[ch] + (c1[ch] - c0[ch]) * f
-                row[o + ch] = int(v + (sheen[ch] - v) * k)
-        return Image.frombytes("RGB", (w, 1), bytes(row))
+            k = np.where((dx > -3.5) & (dx < 3.5), np.exp(-np.minimum(16.0, dx * dx)) * 0.78, 0.0)
+            sh_arr = np.asarray(sheen, dtype=np.float32)
+            row = np.clip(v + (sh_arr[None, :] - v) * k[:, None], 0, 255).astype(np.uint8)
+            return Image.frombytes("RGB", (w, 1), row.tobytes())
+        except Exception:
+            row = bytearray(w * 3)
+            for x in range(w):
+                p = ((x / period + drift) % 1.0) * n
+                i0 = int(p)
+                f = p - i0
+                f = f * f * (3.0 - 2.0 * f)
+                c0, c1 = pal[i0 % n], pal[(i0 + 1) % n]
+                dx = (x - bx) * inv_bw
+                k = math.exp(-dx * dx) * 0.78 if -3.5 < dx < 3.5 else 0.0
+                o = x * 3
+                for ch in range(3):
+                    v = c0[ch] + (c1[ch] - c0[ch]) * f
+                    row[o + ch] = int(v + (sheen[ch] - v) * k)
+            return Image.frombytes("RGB", (w, 1), bytes(row))
 
     def _shimmer_mask(self, text, font, anchor=None):
         """Glyph coverage mask plus its offset from the draw origin, matching _stamp_text placement."""
@@ -3551,12 +3642,20 @@ class SyncedLyricsOverlay:
         cache[key] = (mask, bb[0], bb[1])
         return cache[key]
 
-    def _shimmer_fill(self, mask, anim_t: float, alpha: int = 255, tone: float = 0.0):
+    def _shimmer_fill(self, mask, anim_t: float, alpha: int = 255, tone: float = 0.0, swap: bool = False):
         """Colours a glyph mask with the sweeping album gradient."""
         w, h = mask.size
-        patch = self._shimmer_strip(w, anim_t, tone).resize((w, h), Image.Resampling.NEAREST).convert("RGBA")
+        patch = self._shimmer_strip(w, anim_t, tone, swap=swap).resize((w, h), Image.Resampling.NEAREST).convert("RGBA")
         a = max(0, min(255, int(alpha)))
-        patch.putalpha(mask if a >= 252 else mask.point(lambda p: (p * a) // 255))
+        if a >= 252:
+            patch.putalpha(mask)
+        else:
+            luts = self.__dict__.setdefault("_shimmer_a_luts", {})
+            lut = luts.get(a)
+            if lut is None:
+                lut = [(p * a) // 255 for p in range(256)]
+                luts[a] = lut
+            patch.putalpha(mask.point(lut))
         return patch
 
     def _stamp_shimmer(self, canvas_img, x, y, text, font, alpha: int = 255, anim_t: float = 0.0,
@@ -3607,12 +3706,15 @@ class SyncedLyricsOverlay:
                     return True
         return False
 
-    def _get_tinted_icon(self, ico: str, emoji_font, accent_rgb, is_active: bool):
+    def _get_tinted_icon(self, ico: str, emoji_font, accent_rgb, is_active: bool, text_rgb=None):
         """Renders and caches monochrome-pearl or pastel album-duotone aesthetic icons."""
         if not ico or not emoji_font:
             return None
-        q_acc = (accent_rgb[0] // 8 * 8, accent_rgb[1] // 8 * 8, accent_rgb[2] // 8 * 8) if is_active else (0, 0, 0)
-        key = (ico, emoji_font.size, q_acc, bool(is_active))
+        base_col = tuple(int(c) for c in text_rgb[:3]) if text_rgb is not None else (
+            tuple(int(c) for c in accent_rgb[:3]) if is_active else (195, 202, 215)
+        )
+        q_acc = (base_col[0] // 8 * 8, base_col[1] // 8 * 8, base_col[2] // 8 * 8)
+        key = (ico, emoji_font.size, q_acc, bool(is_active), text_rgb is not None)
         cached = self._icon_patch_cache.get(key)
         if cached is not None:
             return cached
@@ -3633,13 +3735,15 @@ class SyncedLyricsOverlay:
         a = crop.getchannel("A")
         lum = ImageOps.autocontrast(crop.convert("L"), cutoff=2)
         if is_active:
-            dark = (int(accent_rgb[0] * 0.55), int(accent_rgb[1] * 0.55), int(accent_rgb[2] * 0.55))
-            mid = (int(accent_rgb[0] * 0.85 + 38), int(accent_rgb[1] * 0.85 + 38), int(accent_rgb[2] * 0.85 + 38))
-            light = (min(255, int(accent_rgb[0] * 0.35 + 172)), min(255, int(accent_rgb[1] * 0.35 + 172)), min(255, int(accent_rgb[2] * 0.35 + 172)))
+            dark = (int(base_col[0] * 0.44), int(base_col[1] * 0.44), int(base_col[2] * 0.44))
+            mid = (min(255, int(base_col[0] * 0.92 + 16)), min(255, int(base_col[1] * 0.92 + 16)), min(255, int(base_col[2] * 0.92 + 16)))
+            light = (min(255, int(base_col[0] * 0.52 + 122)), min(255, int(base_col[1] * 0.52 + 122)), min(255, int(base_col[2] * 0.52 + 122)))
             colored = ImageOps.colorize(lum, black=dark, mid=mid, white=light).convert("RGBA")
         else:
-            # Frosted monochrome silver-pearl aesthetic
-            colored = ImageOps.colorize(lum, black=(115, 122, 138), mid=(195, 202, 215), white=(245, 247, 252)).convert("RGBA")
+            dark = (int(base_col[0] * 0.36), int(base_col[1] * 0.36), int(base_col[2] * 0.36))
+            mid = (min(255, int(base_col[0] * 0.78 + 18)), min(255, int(base_col[1] * 0.78 + 18)), min(255, int(base_col[2] * 0.78 + 18)))
+            light = (min(255, int(base_col[0] * 0.65 + 84)), min(255, int(base_col[1] * 0.65 + 84)), min(255, int(base_col[2] * 0.65 + 84)))
+            colored = ImageOps.colorize(lum, black=dark, mid=mid, white=light).convert("RGBA")
         colored.putalpha(a)
 
         if len(self._icon_patch_cache) > 240:
@@ -3647,14 +3751,20 @@ class SyncedLyricsOverlay:
         self._icon_patch_cache[key] = colored
         return colored
 
-    def _stamp_icon(self, canvas_img, x: int, y: int, ico: str, emoji_font, accent_rgb, is_active: bool, alpha_mul: float = 1.0):
-        patch = self._get_tinted_icon(ico, emoji_font, accent_rgb, is_active)
+    def _stamp_icon(self, canvas_img, x: int, y: int, ico: str, emoji_font, accent_rgb, is_active: bool, alpha_mul: float = 1.0, text_rgb=None):
+        patch = self._get_tinted_icon(ico, emoji_font, accent_rgb, is_active, text_rgb=text_rgb)
         if patch is None:
             return
         if alpha_mul < 0.98:
             patch = patch.copy()
-            a = patch.getchannel("A").point(lambda p: int(p * alpha_mul))
-            patch.putalpha(a)
+            a_k = max(0.0, min(1.0, alpha_mul))
+            luts = self.__dict__.setdefault("_shimmer_a_luts", {})
+            q_a = int(round(a_k * 255))
+            lut = luts.get(q_a)
+            if lut is None:
+                lut = [(p * q_a) // 255 for p in range(256)]
+                luts[q_a] = lut
+            patch.putalpha(patch.getchannel("A").point(lut))
         canvas_img.alpha_composite(patch, (max(0, min(canvas_img.width - 1, int(x))), max(0, min(canvas_img.height - 1, int(y)))))
 
     def _icon_width(self, draw, ico, emoji_font):
@@ -3680,7 +3790,7 @@ class SyncedLyricsOverlay:
         self, canvas_img, draw, cx_center, y_center, word_text, font, fill_rgba,
         ico=None, emoji_font=None, accent_rgb=(236, 72, 153), is_active=True,
         shadow_a=210, glow_draw=None, glow_col=None, lit_ratio=None, lit_rgba=None, glow_img=None,
-        shimmer_t=None, shimmer_tone=0.0
+        shimmer_t=None, shimmer_tone=0.0, text_rgb=None
     ):
         ox, oy, tw, th, is_sh, f_use = self._text_box(draw, word_text, font)
         iw = self._icon_width(draw, ico, emoji_font)
@@ -3694,24 +3804,53 @@ class SyncedLyricsOverlay:
         else:
             self._stamp_text(canvas_img, draw, x, y, word_text, f_use if not is_sh else font, fill_rgba, shadow_alpha=shadow_a, lit_ratio=lit_ratio, lit_rgba=lit_rgba)
         if iw and emoji_font and canvas_img is not None:
-            patch = self._get_tinted_icon(ico, emoji_font, accent_rgb, is_active)
+            emo_rgb = text_rgb if text_rgb is not None else fill_rgba[:3]
+            patch = self._get_tinted_icon(ico, emoji_font, accent_rgb, is_active, text_rgb=emo_rgb)
             if patch is not None:
                 ex = int(cx_center - total_w * 0.5) + tw + 10
                 ey = int(y_center - patch.height * 0.5)
-                self._stamp_icon(canvas_img, ex, ey, ico, emoji_font, accent_rgb, is_active, alpha_mul=fill_rgba[3] / 255.0)
+                self._stamp_icon(canvas_img, ex, ey, ico, emoji_font, accent_rgb, is_active, alpha_mul=fill_rgba[3] / 255.0, text_rgb=emo_rgb)
         return total_w, th
+
+    def _draw_kinetic_word_cached(self, canvas_img, tx, ty, word, font_orig, f_draw, is_sh, col, shadow_alpha=215):
+        """Renders and caches non-shimmered kinetic words with drop shadow to avoid per-frame font rasterization."""
+        if is_sh or needs_complex_shaping(word):
+            self._stamp_text(canvas_img, ImageDraw.Draw(canvas_img), tx, ty, word, f_draw, col, shadow_alpha=shadow_alpha)
+            return
+        cache = self.__dict__.setdefault("_kinetic_word_cache", {})
+        f_sz = int(getattr(f_draw, "size", 24))
+        key = (word, id(f_draw), f_sz, tuple(col), shadow_alpha)
+        hit = cache.get(key)
+        if hit is None:
+            scratch = ImageDraw.Draw(Image.new("L", (2, 2)))
+            ox, oy, ww, wh, _s, _f = self._text_box(scratch, word, f_draw)
+            pad = 6
+            patch = Image.new("RGBA", (max(2, ww + pad * 2), max(2, wh + pad * 2)), (0, 0, 0, 0))
+            pd = ImageDraw.Draw(patch)
+            px0, py0 = pad - ox, pad - oy
+            if shadow_alpha > 0:
+                pd.text((px0 + 1, py0 + 2), word, font=f_draw, fill=(0, 0, 0, shadow_alpha))
+            pd.text((px0, py0), word, font=f_draw, fill=col)
+            if len(cache) > 400:
+                cache.clear()
+            hit = (patch, ox - pad, oy - pad)
+            cache[key] = hit
+        patch, dx, dy = hit
+        self._composite_clamped(canvas_img, patch, int(tx + dx), int(ty + dy))
 
     def _draw_word_line_kinetic(
         self, canvas_img, draw, y_center, words, w_idx, w_u, eff_pos, font, emoji_font,
         active_col, done_col, todo_col, accent_rgb=(236, 72, 153), show_icons=True, glow_layer=None,
-        wave_amp=0.0, active_lift=0.0, active_pop=False, max_w=None, anim_t=0.0, sec_rgb=None
+        wave_amp=0.0, active_lift=0.0, active_pop=False, max_w=None, anim_t=0.0, sec_rgb=None,
+        text_col=None
     ):
-        """Draws a line with smooth per-word wave motion, spring pop, lift, and monochrome/duotone icons."""
+        """Draws a line with smooth per-word wave motion, spring pop, lift, and text-colored icons."""
         max_line_w = (max_w or (self.OVERLAY_W - 80))
         e_boost = self.energy_boost if self.chorus_boost else 0.0
         duet_on = bool(self.duet_split and sec_rgb is not None and sec_rgb != accent_rgb)
         wave_eff = wave_amp * (1.0 + 0.55 * e_boost) if wave_amp > 0.0 else 0.0
         lift_eff = active_lift * (1.0 + 0.35 * e_boost) if active_lift > 0.0 else 0.0
+        emo_rgb = text_col if text_col is not None else active_col[:3]
 
         def _layout(f_txt, f_emo):
             sp = self._measure_text(draw, " ", f_txt)[0]
@@ -3732,17 +3871,29 @@ class SyncedLyricsOverlay:
                 tot += ww + iw + (sp if i < len(words) - 1 else 0)
             return sp, toks, tot
 
-        space_w, tokens, total_w = _layout(font, emoji_font)
-        for _sh_pass in range(4):
-            if total_w <= max_line_w or font.size <= 16:
-                break
-            ratio = max(0.55, min(0.84, (max_line_w - 16) / max(1, total_w)))
-            f_c = self._get_font("bold", max(14, int(font.size * ratio))) or font
-            fe_c = self._get_font("emoji", max(12, int(emoji_font.size * ratio))) if emoji_font else None
-            if f_c.size >= font.size:
-                break
-            font, emoji_font = f_c, fe_c
-            space_w, tokens, total_w = _layout(font, emoji_font)
+        lcache = self.__dict__.setdefault("_kinetic_layout_cache", {})
+        w_sig = tuple((wobj["word"], wobj.get("icon") or "") for wobj in words)
+        pop_q = int(round((0.14 + 0.05 * e_boost) * 20)) if (active_pop and w_idx >= 0) else -1
+        lkey = (w_sig, font.size, emoji_font.size if emoji_font else 0, int(max_line_w), bool(show_icons), w_idx if active_pop else -1, pop_q, self.OVERLAY_W)
+        cached_lay = lcache.get(lkey)
+        if cached_lay is not None:
+            space_w, tokens, total_w = cached_lay
+        else:
+            f_cur, fe_cur = font, emoji_font
+            space_w, tokens, total_w = _layout(f_cur, fe_cur)
+            for _sh_pass in range(4):
+                if total_w <= max_line_w or f_cur.size <= 16:
+                    break
+                ratio = max(0.55, min(0.84, (max_line_w - 16) / max(1, total_w)))
+                f_c = self._get_font("bold", max(14, int(f_cur.size * ratio))) or f_cur
+                fe_c = self._get_font("emoji", max(12, int(fe_cur.size * ratio))) if fe_cur else None
+                if f_c.size >= f_cur.size:
+                    break
+                f_cur, fe_cur = f_c, fe_c
+                space_w, tokens, total_w = _layout(f_cur, fe_cur)
+            if len(lcache) > 256:
+                lcache.clear()
+            lcache[lkey] = (space_w, tokens, total_w)
 
         cx = max(24, int((self.OVERLAY_W - total_w) * 0.5))
         gd = ImageDraw.Draw(glow_layer) if glow_layer is not None else None
@@ -3775,15 +3926,16 @@ class SyncedLyricsOverlay:
 
             if is_act and canvas_img is not None:
                 self._stamp_shimmer(canvas_img, tx, ty, w, f_draw, col[3], anim_t, shadow_alpha=215)
-            else:
-                self._stamp_text(canvas_img, draw, tx, ty, w, f_draw, col, shadow_alpha=215)
+            elif canvas_img is not None:
+                self._draw_kinetic_word_cached(canvas_img, tx, ty, w, f_orig, f_draw, is_sh, col, shadow_alpha=215)
             cx += ww
             if iw and fe_use and canvas_img is not None:
                 ico_dy = int(-2 * math.sin(anim_t * 2.8)) if is_act else 0
-                patch = self._get_tinted_icon(ico, fe_use, w_acc, is_active=(w_idx >= 0 and i <= w_idx))
+                is_lit = (w_idx >= 0 and i <= w_idx)
+                patch = self._get_tinted_icon(ico, fe_use, w_acc, is_active=is_lit, text_rgb=emo_rgb)
                 if patch is not None:
                     ey = int(wy - patch.height * 0.5) + ico_dy
-                    self._stamp_icon(canvas_img, cx + 6, ey, ico, fe_use, w_acc, is_active=(w_idx >= 0 and i <= w_idx), alpha_mul=col[3] / 255.0)
+                    self._stamp_icon(canvas_img, cx + 6, ey, ico, fe_use, w_acc, is_active=is_lit, alpha_mul=col[3] / 255.0, text_rgb=emo_rgb)
                     if is_act and gd is not None:
                         gd.ellipse([cx + 4, ey, cx + 6 + patch.width, ey + patch.height], fill=(*w_acc, 110))
                 cx += iw
@@ -3829,6 +3981,19 @@ class SyncedLyricsOverlay:
             view = getattr(self, "_bloom_view_ref", None)
             snap = self._bloom().snapshot_from_view(view) if view is not None else None
             return snap if (snap is not None and snap.size == (W, H)) else None
+        if isinstance(src, str) and src == "book":
+            view = getattr(self, "_book_view_ref", None)
+            snap = self._book().snapshot_from_view(view) if view is not None else None
+            return snap if (snap is not None and snap.size == (W, H)) else None
+        if isinstance(src, str) and src == "karaoke_dib":
+            view = getattr(self, "_kara_view_ref", None)
+            if view is not None and view.size == (W, H):
+                try:
+                    b, g, r, a = view.split()
+                    return Image.merge("RGBA", (r, g, b, a))
+                except Exception:
+                    return None
+            return None
         if src is None:
             return None
         if src.size == (W, H) and ox == 0 and oy == 0:
@@ -4516,6 +4681,7 @@ class SyncedLyricsOverlay:
                 max_w=LW - 80,
                 anim_t=anim_t,
                 sec_rgb=sec,
+                text_col=text_col,
             )
 
         self.OVERLAY_W, self.OVERLAY_H = saved_w, saved_h
@@ -4661,8 +4827,8 @@ class SyncedLyricsOverlay:
 
         base_pts = self._get_line_constellation_pts(cur_line_idx, subset, W, H)
         pts = []
-        star_dy = int(30 * s)
-        word_dy = -int(22 * s)
+        star_dy = int(18 * min(1.4, s))
+        word_dy = -int(12 * min(1.4, s))
         for (bx, by), wobj in zip(base_pts, subset):
             gi = wobj["g_idx"]
             ox = 6.0 * math.cos(anim_t * 0.78 + gi * 1.37)
@@ -4839,17 +5005,28 @@ class SyncedLyricsOverlay:
                 ox_t, oy_t, ww_t, wh_t, is_sh_t, f_u_t = self._text_box(td, display_word, f_w)
                 if ww_t > 0 and wh_t > 0:
                     pw_c, ph_c = ww_t + 8, wh_t + 8
-                    base_p = Image.new("RGBA", (pw_c, ph_c), (0, 0, 0, 0))
-                    lit_p = Image.new("RGBA", (pw_c, ph_c), (0, 0, 0, 0))
-                    self._stamp_text(base_p, ImageDraw.Draw(base_p), 4 - (0 if is_sh_t else ox_t), 4 - (0 if is_sh_t else oy_t),
-                                     display_word, f_u_t if not is_sh_t else f_w, (*base_rgb, int(alpha * 0.86)), shadow_alpha=0)
-                    self._stamp_shimmer(lit_p, 4 - (0 if is_sh_t else ox_t), 4 - (0 if is_sh_t else oy_t),
-                                        display_word, f_u_t if not is_sh_t else f_w, alpha, anim_t,
-                                        tone=0.30 * (1.0 - trans_u))
+                    base_cache = self.__dict__.setdefault("_const_base_cache", {})
+                    bk = (display_word, sz, tuple(base_rgb), int(alpha * 0.86))
+                    base_p = base_cache.get(bk)
+                    if base_p is None:
+                        base_p = Image.new("RGBA", (pw_c, ph_c), (0, 0, 0, 0))
+                        self._stamp_text(base_p, ImageDraw.Draw(base_p), 4 - (0 if is_sh_t else ox_t), 4 - (0 if is_sh_t else oy_t),
+                                         display_word, f_u_t if not is_sh_t else f_w, (*base_rgb, int(alpha * 0.86)), shadow_alpha=0)
+                        if len(base_cache) > 64:
+                            base_cache.clear()
+                        base_cache[bk] = base_p
                     split_x = max(0, min(pw_c, int(round(4 + ww_t * max(0.0, min(1.0, word_prog))))))
                     combined_p = base_p.copy()
                     if split_x > 0:
-                        combined_p.alpha_composite(lit_p.crop((0, 0, split_x, ph_c)), (0, 0))
+                        lit_mask, lox, loy = self._shimmer_mask(display_word, f_u_t if not is_sh_t else f_w)
+                        tone_k = round(0.30 * (1.0 - trans_u), 2)
+                        lit_full = self._shimmer_fill(lit_mask, anim_t, alpha, tone=tone_k)
+                        sx_off = 4 - (0 if is_sh_t else ox_t) + lox
+                        sy_off = 4 - (0 if is_sh_t else oy_t) + loy
+                        mx0 = max(0, sx_off)
+                        mx1 = min(split_x, sx_off + lit_full.width)
+                        if mx1 > mx0:
+                            combined_p.alpha_composite(lit_full, (mx0, sy_off), (mx0 - sx_off, 0, mx1 - sx_off, lit_full.height))
                     cpx, cpy = int(lx - ww_t * 0.5 - 4), int(ly - wh_t * 0.5 - 4)
                     self._composite_clamped(txt_layer, combined_p, cpx, cpy)
                     word_rects.append((cpx, cpy, cpx + pw_c, cpy + ph_c))
@@ -4874,7 +5051,7 @@ class SyncedLyricsOverlay:
             im.alpha_composite(txt_layer, (rx0, ry0), (rx0, ry0, rx1, ry1))
         self._const_txt_prev = merged
         occ_rects.extend(merged)
-        self._frame_tiles = (id(im), occ_rects, occ_lines)
+        self._frame_tiles = None
         self._const_prev_box = (x0, y0, x1, y1)
         self._const_prev_size = (W, H)
         # Return the complete transparent frame. The Constellation layered window uses
@@ -4933,25 +5110,14 @@ class SyncedLyricsOverlay:
         self._stage_bg_key = key
         return bg
 
-    def _render_karaoke_scene(self, img, words, w_idx, w_u, anim_t, accent, sec, text_col, album_art=None):
-        """Poster karaoke: black-weight wrapped line on blurred album colour, active word lit + caret."""
-        W, H = img.size
-        if not words:
-            img.paste(self._stage_background(W, H, accent, sec, "Karaoke", album_art), (0, 0))
-            return img
-        w_idx = max(0, min(len(words) - 1, w_idx))
+    def _kara_prepare_line(self, d, W: int, H: int, words, s: float):
+        """Caches wrapped row layout for Karaoke so 60Hz ticks skip measuring."""
         line_txt = " ".join(w["word"] for w in words)
-        key = (W, H, tuple(accent), tuple(sec), tuple(text_col), id(album_art), line_txt, w_idx, round(self.font_scale, 3), round(w_u, 3), int(anim_t * 60))
-        if getattr(self, "_kara_key", None) == key and getattr(self, "_kara_plate", None) is not None:
-            img.paste(self._kara_plate, (0, 0))
-            if getattr(self, "_kara_hint_rect", None):
-                self._frame_hint = (id(img), self._kara_hint_rect, id(self._stage_bg))
-            return img
-
-        img.paste(self._stage_background(W, H, accent, sec, "Karaoke", album_art), (0, 0))
-        d = ImageDraw.Draw(img)
-        s = self.font_scale
-
+        k = (W, H, line_txt, round(s, 3))
+        lcache = self.__dict__.setdefault("_kara_layout_cache", {})
+        hit = lcache.get(k)
+        if hit is not None:
+            return hit
         maxw = int(W * 0.78)
         size = int(64 * s)
         rows, cur = [], []
@@ -4971,79 +5137,251 @@ class SyncedLyricsOverlay:
             if len(rows) <= 2:
                 break
             size -= 5
-
         line_h = int(size * 1.16)
         gap = int(size * 0.32)
         top = int(H * 0.50 - (line_h * len(rows)) * 0.5)
+        pad = int(size * 1.4) + 40
+        hint_rect = (
+            max(0, int(W * 0.5 - maxw * 0.5) - pad),
+            max(0, int(top) - pad),
+            min(W, int(W * 0.5 + maxw * 0.5) + pad),
+            min(H, int(top + line_h * len(rows)) + pad),
+        )
+        if len(lcache) > 128:
+            lcache.clear()
+        res = (size, rows, line_h, gap, top, hint_rect)
+        lcache[k] = res
+        return res
 
-        def _paste_word(txt, font, fill, cxp, cyp, angle):
-            # Each word keeps a fixed tilt, so its rotated patch is reused until its size or colour
-            # changes (rotating ~10 words a frame cost ~19 ms).
-            pkey = (txt, int(font.size), tuple(fill), round(angle, 3))
-            pcache = getattr(self, "_kara_patch_cache", None)
-            if pcache is None:
-                pcache = {}
-                self._kara_patch_cache = pcache
-            patch = pcache.get(pkey)
-            if patch is None:
-                fox, foy, fw, fh, is_sh, fu = self._text_box(d, txt, font)
-                p_pad = int(font.size * 0.30) + 6
-                patch = Image.new("RGBA", (max(2, int(fw + p_pad * 2)), max(2, int(fh + p_pad * 2))), (0, 0, 0, 0))
-                pd = ImageDraw.Draw(patch)
-                self._stamp_text(patch, pd, p_pad - (0 if is_sh else fox), p_pad - (0 if is_sh else foy),
-                                 txt, fu, fill, shadow_alpha=0)
-                if abs(angle) > 0.05:
-                    patch = patch.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
-                if len(pcache) > 160:
-                    pcache.clear()
-                pcache[pkey] = patch
-            img.alpha_composite(patch, (int(cxp - patch.width * 0.5), int(cyp - patch.height * 0.5)))
+    def _kara_caret_glow(self, bar_w: int, bar_h: int, glow_rgb):
+        cg_w, cg_h = max(24, bar_w * 8), bar_h + 28
+        key = (bar_w, bar_h, tuple(glow_rgb))
+        cache = self.__dict__.setdefault("_kara_caret_cache", {})
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        cg = Image.new("RGBA", (cg_w, cg_h), (0, 0, 0, 0))
+        ImageDraw.Draw(cg).rounded_rectangle(
+            [cg_w // 2 - max(2, bar_w // 2), 14, cg_w // 2 + max(2, bar_w // 2), cg_h - 14],
+            radius=max(2, bar_w // 2), fill=(*glow_rgb, 245))
+        cg = cg.filter(ImageFilter.GaussianBlur(radius=8))
+        if len(cache) > 48:
+            cache.clear()
+        cache[key] = cg
+        return cg
 
-        def _paste_gradient_word(txt, font, cxp, cyp, alpha):
+    def _kara_word_patch(self, d, txt, font, fill, angle):
+        pkey = (txt, int(font.size), tuple(fill), round(angle, 3))
+        pcache = self.__dict__.setdefault("_kara_patch_cache", {})
+        patch = pcache.get(pkey)
+        if patch is None:
+            fox, foy, fw, fh, is_sh, fu = self._text_box(d, txt, font)
+            p_pad = int(font.size * 0.30) + 6
+            patch = Image.new("RGBA", (max(2, int(fw + p_pad * 2)), max(2, int(fh + p_pad * 2))), (0, 0, 0, 0))
+            pd = ImageDraw.Draw(patch)
+            self._stamp_text(patch, pd, p_pad - (0 if is_sh else fox), p_pad - (0 if is_sh else foy),
+                             txt, fu, fill, shadow_alpha=0)
+            if abs(angle) > 0.05:
+                patch = patch.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True)
+            if len(pcache) > 192:
+                pcache.clear()
+            pcache[pkey] = patch
+        return patch
+
+    def _kara_gradient_mask(self, d, txt, font):
+        mask_key = (txt, int(font.size))
+        mask_cache = self.__dict__.setdefault("_kara_gradient_masks", {})
+        glyph_mask = mask_cache.get(mask_key)
+        if glyph_mask is None:
             gx, gy, gw, gh, shaped, real_font = self._text_box(d, txt, font)
             pad_g = int(font.size * 0.30) + 6
-            mask_key = (txt, int(font.size))
-            mask_cache = getattr(self, "_kara_gradient_masks", None)
-            if mask_cache is None:
-                mask_cache = {}
-                self._kara_gradient_masks = mask_cache
-            glyph_mask = mask_cache.get(mask_key)
-            if glyph_mask is None:
-                glyph_rgba = Image.new("RGBA", (max(2, gw + pad_g * 2), max(2, gh + pad_g * 2)), (0, 0, 0, 0))
-                self._stamp_text(
-                    glyph_rgba, ImageDraw.Draw(glyph_rgba), pad_g - (0 if shaped else gx),
-                    pad_g - (0 if shaped else gy), txt, real_font, (255, 255, 255, 255), shadow_alpha=0
-                )
-                glyph_mask = glyph_rgba.getchannel("A")
-                if len(mask_cache) >= 96:
-                    mask_cache.clear()
-                mask_cache[mask_key] = glyph_mask
-            # Light tone: the album wash behind Karaoke is already saturated, so the word stays pale.
-            gradient = self._shimmer_fill(glyph_mask, anim_t, alpha, tone=0.45)
-            img.alpha_composite(gradient, (int(cxp - gradient.width * 0.5), int(cyp - gradient.height * 0.5)))
+            glyph_rgba = Image.new("RGBA", (max(2, gw + pad_g * 2), max(2, gh + pad_g * 2)), (0, 0, 0, 0))
+            self._stamp_text(
+                glyph_rgba, ImageDraw.Draw(glyph_rgba), pad_g - (0 if shaped else gx),
+                pad_g - (0 if shaped else gy), txt, real_font, (255, 255, 255, 255), shadow_alpha=0
+            )
+            glyph_mask = glyph_rgba.getchannel("A")
+            if len(mask_cache) >= 96:
+                mask_cache.clear()
+            mask_cache[mask_key] = glyph_mask
+        return glyph_mask
 
-        def _word_glow(txt, font, col):
-            gkey = (txt, int(font.size), tuple(col))
-            gcache = getattr(self, "_kara_glow_cache", None)
-            if gcache is None:
-                gcache = {}
-                self._kara_glow_cache = gcache
-            hit = gcache.get(gkey)
-            if hit is not None:
-                return hit
-            gox, goy, gw, gh, gis_sh, gfu = self._text_box(d, txt, font)
-            gpad = int(font.size * 0.55) + 8
-            gp = Image.new("RGBA", (max(2, int(gw + gpad * 2)), max(2, int(gh + gpad * 2))), (0, 0, 0, 0))
-            gpd = ImageDraw.Draw(gp)
-            self._stamp_text(gp, gpd, gpad - (0 if gis_sh else gox), gpad - (0 if gis_sh else goy),
-                             txt, gfu, col, shadow_alpha=0)
-            gp_tight = gp.filter(ImageFilter.GaussianBlur(radius=max(5, int(font.size * 0.22))))
-            gp_wide = gp.filter(ImageFilter.GaussianBlur(radius=max(12, int(font.size * 0.46))))
-            gp = Image.alpha_composite(_scale_alpha(gp_wide, 0.62), gp_tight)
-            if len(gcache) > 48:
-                gcache.clear()
-            gcache[gkey] = gp
-            return gp
+    def _kara_word_glow(self, d, txt, font, col):
+        gkey = (txt, int(font.size), tuple(col))
+        gcache = self.__dict__.setdefault("_kara_glow_cache", {})
+        hit = gcache.get(gkey)
+        if hit is not None:
+            return hit
+        gox, goy, gw, gh, gis_sh, gfu = self._text_box(d, txt, font)
+        gpad = int(font.size * 0.55) + 8
+        gp = Image.new("RGBA", (max(2, int(gw + gpad * 2)), max(2, int(gh + gpad * 2))), (0, 0, 0, 0))
+        gpd = ImageDraw.Draw(gp)
+        self._stamp_text(gp, gpd, gpad - (0 if gis_sh else gox), gpad - (0 if gis_sh else goy),
+                         txt, gfu, col, shadow_alpha=0)
+        gp_tight = gp.filter(ImageFilter.GaussianBlur(radius=max(5, int(font.size * 0.22))))
+        gp_wide = gp.filter(ImageFilter.GaussianBlur(radius=max(12, int(font.size * 0.46))))
+        gp = Image.alpha_composite(_scale_alpha(gp_wide, 0.62), gp_tight)
+        if len(gcache) > 64:
+            gcache.clear()
+        gcache[gkey] = gp
+        return gp
+
+    def _present_karaoke_dib(self, surf, words, w_idx, w_u, anim_t, accent, sec, text_col, album_art=None, px_dx: int = 0, px_dy: int = 0):
+        """Renders Karaoke into a tight lyric-region patch (pre-swapped BGRA) straight onto the DIB."""
+        W, H = self.OVERLAY_W, self.OVERLAY_H
+        view = surf._pil_view()
+        if view is None:
+            return
+        stage_bg = self._stage_background(W, H, accent, sec, "Karaoke", album_art)
+        if getattr(self, "_kara_sw_src_id", None) != id(stage_bg) or getattr(self, "_kara_bg_sw", None) is None:
+            r, g, b, a = stage_bg.split()
+            self._kara_bg_sw = Image.merge("RGBA", (b, g, r, a))
+            self._kara_sw_src_id = id(stage_bg)
+        bg_sw = self._kara_bg_sw
+
+        if (getattr(self, "_kara_dib_bg_id", None) != id(bg_sw)
+                or getattr(self, "_kara_dib_size", None) != (W, H)):
+            view.paste(bg_sw, (0, 0))
+            self._kara_dib_bg_id = id(bg_sw)
+            self._kara_dib_size = (W, H)
+            self._kara_dib_prev_box = None
+
+        w_idx = max(0, min(len(words) - 1, w_idx))
+        scratch = ImageDraw.Draw(Image.new("RGBA", (2, 2)))
+        size, rows, line_h, gap, top, hint_rect = self._kara_prepare_line(scratch, W, H, words, self.font_scale)
+        rx0 = max(0, hint_rect[0] + px_dx)
+        ry0 = max(0, hint_rect[1] + px_dy)
+        rx1 = min(W, hint_rect[2] + px_dx)
+        ry1 = min(H, hint_rect[3] + px_dy)
+        if rx1 <= rx0 or ry1 <= ry0:
+            return
+
+        sw = lambda c: (c[2], c[1], c[0], c[3]) if len(c) == 4 else (c[2], c[1], c[0])
+        previous_col = _lerp_color((150, 153, 174), accent, 0.12)
+        upcoming_col = _lerp_color((240, 232, 245), accent, 0.12)
+        active_u = w_u * w_u * (3.0 - 2.0 * w_u)
+        act_col = _lerp_color(_lerp_color(accent, (255, 255, 255), 0.10), (255, 255, 255), 0.52 * active_u)
+        active_alpha = int(220 + 35 * active_u)
+
+        def _karaoke_scale(wi):
+            if wi == w_idx:
+                return 1.04 + 0.08 * active_u
+            if wi == w_idx - 1:
+                return 1.08 - 0.12 * active_u
+            return 0.96
+
+        # Static ROI patch holds background + non-changing words (wi != w_idx and wi != w_idx - 1).
+        line_txt = " ".join(w["word"] for w in words)
+        skey = (W, H, tuple(accent), tuple(sec), tuple(text_col), id(bg_sw), line_txt, w_idx, round(self.font_scale, 3), rx0, ry0, rx1, ry1)
+        if getattr(self, "_kara_static_key", None) != skey or getattr(self, "_kara_static_roi", None) is None:
+            static_roi = bg_sw.crop((rx0, ry0, rx1, ry1))
+            f_up = self._get_font("black", int(size * 0.96))
+            f_dn = self._get_font("black", int(size * 0.96))
+            for ri, row in enumerate(rows):
+                row_w = 0
+                for j, wi in enumerate(row):
+                    f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
+                    row_w += self._measure_text(scratch, words[wi]["word"], f_w)[0]
+                    if j:
+                        row_w += gap
+                x = int(W * 0.5 - row_w * 0.5) + px_dx
+                cy = top + px_dy + ri * line_h + line_h * 0.5
+                for wi in row:
+                    txt = words[wi]["word"]
+                    f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
+                    tw = self._measure_text(scratch, txt, f_w)[0]
+                    if wi < w_idx - 1 or wi > w_idx:
+                        cxw = x + tw * 0.5
+                        ang = ((wi * 53) % 9 - 4) * 0.85
+                        is_prev = wi < w_idx
+                        w_col = previous_col if is_prev else upcoming_col
+                        w_a = 176 if is_prev else 224
+                        sp = self._kara_word_patch(scratch, txt, f_w, (0, 0, 0, 120), ang)
+                        self._composite_clamped(static_roi, sp, int(cxw + 1 - sp.width * 0.5) - rx0, int(cy + 3 - sp.height * 0.5) - ry0)
+                        wp = self._kara_word_patch(scratch, txt, f_w, (*sw(w_col), w_a), ang)
+                        self._composite_clamped(static_roi, wp, int(cxw - wp.width * 0.5) - rx0, int(cy - wp.height * 0.5) - ry0)
+                    x += tw + gap
+            self._kara_static_roi = static_roi
+            self._kara_static_key = skey
+
+        patch_sw = self._kara_static_roi.copy()
+        pd = ImageDraw.Draw(patch_sw)
+        glow_col_sw = (*sw(_lerp_color(accent, (255, 255, 255), 0.48)), 238)
+        caret_glow_col_sw = sw(_lerp_color(accent, (255, 255, 255), 0.30))
+        caret_bar_sw = (*sw(accent), 255)
+
+        for ri, row in enumerate(rows):
+            if (w_idx not in row) and ((w_idx - 1) not in row):
+                continue
+            row_w = 0
+            for j, wi in enumerate(row):
+                f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
+                row_w += self._measure_text(scratch, words[wi]["word"], f_w)[0]
+                if j:
+                    row_w += gap
+            x = int(W * 0.5 - row_w * 0.5) + px_dx
+            cy = top + px_dy + ri * line_h + line_h * 0.5
+            for wi in row:
+                txt = words[wi]["word"]
+                f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
+                tw = self._measure_text(scratch, txt, f_w)[0]
+                cxw = x + tw * 0.5
+                if wi == w_idx:
+                    glow = self._kara_word_glow(scratch, txt, f_w, glow_col_sw)
+                    self._composite_clamped(patch_sw, glow, int(cxw - glow.width * 0.5) - rx0, int(cy - glow.height * 0.5) - ry0)
+                    sh_p = self._kara_word_patch(scratch, txt, f_w, (0, 0, 0, 130), 0.0)
+                    self._composite_clamped(patch_sw, sh_p, int(cxw + 1 - sh_p.width * 0.5) - rx0, int(cy + 4 - sh_p.height * 0.5) - ry0)
+                    gmask = self._kara_gradient_mask(scratch, txt, f_w)
+                    grad = self._shimmer_fill(gmask, anim_t, active_alpha, tone=0.45, swap=True)
+                    self._composite_clamped(patch_sw, grad, int(cxw - grad.width * 0.5) - rx0, int(cy - grad.height * 0.5) - ry0)
+                    bar_h = int(size * 0.84)
+                    bar_w = max(2, int(size * 0.07))
+                    bar_x = int(cxw - tw * 0.5 - gap * 0.85 - bar_w)
+                    cg = self._kara_caret_glow(bar_w, bar_h, caret_glow_col_sw)
+                    self._composite_clamped(patch_sw, cg, int(bar_x + bar_w * 0.5 - cg.width * 0.5) - rx0, int(cy - cg.height * 0.5) - ry0)
+                    pd.rounded_rectangle(
+                        [bar_x - rx0, int(cy - bar_h * 0.5) - ry0, bar_x + bar_w - rx0, int(cy + bar_h * 0.5) - ry0],
+                        radius=bar_w // 2, fill=caret_bar_sw
+                    )
+                elif wi == w_idx - 1:
+                    ang = ((wi * 53) % 9 - 4) * 0.85
+                    word_col = _lerp_color(act_col, previous_col, active_u)
+                    word_alpha = int(230 - 54 * active_u)
+                    sh_p = self._kara_word_patch(scratch, txt, f_w, (0, 0, 0, 120), ang)
+                    self._composite_clamped(patch_sw, sh_p, int(cxw + 1 - sh_p.width * 0.5) - rx0, int(cy + 3 - sh_p.height * 0.5) - ry0)
+                    wp = self._kara_word_patch(scratch, txt, f_w, (*sw(word_col), word_alpha), ang)
+                    self._composite_clamped(patch_sw, wp, int(cxw - wp.width * 0.5) - rx0, int(cy - wp.height * 0.5) - ry0)
+                x += tw + gap
+
+        patch_sw = self._apply_beat_chromatic(patch_sw)
+        prev = getattr(self, "_kara_dib_prev_box", None)
+        if prev is not None and prev != (rx0, ry0, rx1, ry1):
+            px0, py0, px1, py1 = prev
+            if py0 < ry0:
+                view.paste(bg_sw.crop((px0, py0, px1, min(py1, ry0))), (px0, py0))
+            if py1 > ry1:
+                view.paste(bg_sw.crop((px0, max(py0, ry1), px1, py1)), (px0, max(py0, ry1)))
+            cx_top, cx_bot = max(py0, ry0), min(py1, ry1)
+            if cx_bot > cx_top:
+                if px0 < rx0:
+                    view.paste(bg_sw.crop((px0, cx_top, min(px1, rx0), cx_bot)), (px0, cx_top))
+                if px1 > rx1:
+                    view.paste(bg_sw.crop((max(px0, rx1), cx_top, px1, cx_bot)), (max(px0, rx1), cx_top))
+        view.paste(patch_sw, (rx0, ry0))
+        self._kara_dib_prev_box = (rx0, ry0, rx1, ry1)
+        self._kara_view_ref = view
+
+    def _render_karaoke_scene(self, img, words, w_idx, w_u, anim_t, accent, sec, text_col, album_art=None):
+        """Poster karaoke: black-weight wrapped line on blurred album colour, active word lit + caret."""
+        W, H = img.size
+        stage_bg = self._stage_background(W, H, accent, sec, "Karaoke", album_art)
+        if not words:
+            img.paste(stage_bg, (0, 0))
+            return img
+        w_idx = max(0, min(len(words) - 1, w_idx))
+        scratch = ImageDraw.Draw(Image.new("RGBA", (2, 2)))
+        size, rows, line_h, gap, top, hint_rect = self._kara_prepare_line(scratch, W, H, words, self.font_scale)
+        rx0, ry0, rx1, ry1 = hint_rect
 
         previous_col = _lerp_color((150, 153, 174), accent, 0.12)
         upcoming_col = _lerp_color((240, 232, 245), accent, 0.12)
@@ -5058,57 +5396,89 @@ class SyncedLyricsOverlay:
                 return 1.08 - 0.12 * active_u
             return 0.96
 
+        line_txt = " ".join(w["word"] for w in words)
+        skey = ("rgba", W, H, tuple(accent), tuple(sec), tuple(text_col), id(stage_bg), line_txt, w_idx, round(self.font_scale, 3))
+        if getattr(self, "_kara_rgba_static_key", None) != skey or getattr(self, "_kara_rgba_static_roi", None) is None:
+            static_roi = stage_bg.crop((rx0, ry0, rx1, ry1))
+            for ri, row in enumerate(rows):
+                row_w = 0
+                for j, wi in enumerate(row):
+                    f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
+                    row_w += self._measure_text(scratch, words[wi]["word"], f_w)[0]
+                    if j:
+                        row_w += gap
+                x = int(W * 0.5 - row_w * 0.5)
+                cy = top + ri * line_h + line_h * 0.5
+                for wi in row:
+                    txt = words[wi]["word"]
+                    f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
+                    tw = self._measure_text(scratch, txt, f_w)[0]
+                    if wi < w_idx - 1 or wi > w_idx:
+                        cxw = x + tw * 0.5
+                        ang = ((wi * 53) % 9 - 4) * 0.85
+                        is_prev = wi < w_idx
+                        w_col = previous_col if is_prev else upcoming_col
+                        w_a = 176 if is_prev else 224
+                        sp = self._kara_word_patch(scratch, txt, f_w, (0, 0, 0, 120), ang)
+                        self._composite_clamped(static_roi, sp, int(cxw + 1 - sp.width * 0.5) - rx0, int(cy + 3 - sp.height * 0.5) - ry0)
+                        wp = self._kara_word_patch(scratch, txt, f_w, (*w_col, w_a), ang)
+                        self._composite_clamped(static_roi, wp, int(cxw - wp.width * 0.5) - rx0, int(cy - wp.height * 0.5) - ry0)
+                    x += tw + gap
+            self._kara_rgba_static_roi = static_roi
+            self._kara_rgba_static_key = skey
+
+        patch = self._kara_rgba_static_roi.copy()
+        pd = ImageDraw.Draw(patch)
+        glow_col = (*_lerp_color(accent, (255, 255, 255), 0.48), 238)
+        caret_glow_col = _lerp_color(accent, (255, 255, 255), 0.30)
+
         for ri, row in enumerate(rows):
+            if (w_idx not in row) and ((w_idx - 1) not in row):
+                continue
             row_w = 0
             for j, wi in enumerate(row):
                 f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
-                row_w += self._measure_text(d, words[wi]["word"], f_w)[0]
+                row_w += self._measure_text(scratch, words[wi]["word"], f_w)[0]
                 if j:
                     row_w += gap
             x = int(W * 0.5 - row_w * 0.5)
             cy = top + ri * line_h + line_h * 0.5
-            for j, wi in enumerate(row):
+            for wi in row:
                 txt = words[wi]["word"]
                 f_w = self._get_font("black", int(size * _karaoke_scale(wi)))
-                tw = self._measure_text(d, txt, f_w)[0]
+                tw = self._measure_text(scratch, txt, f_w)[0]
                 cxw = x + tw * 0.5
-                ang = 0.0 if wi == w_idx else ((wi * 53) % 9 - 4) * 0.85
                 if wi == w_idx:
-                    # Light-coloured halo: against the album wash an accent-tinted glow just
-                    # disappears, so the bloom is pushed toward white and carries the word.
-                    glow = _word_glow(txt, f_w, (*_lerp_color(accent, (255, 255, 255), 0.48), 238))
-                    img.alpha_composite(glow, (int(cxw - glow.width * 0.5), int(cy - glow.height * 0.5)))
-                    _paste_word(txt, f_w, (0, 0, 0, 130), cxw + 1, cy + 4, ang)
-                    _paste_gradient_word(txt, f_w, cxw, cy, active_alpha)
+                    glow = self._kara_word_glow(scratch, txt, f_w, glow_col)
+                    self._composite_clamped(patch, glow, int(cxw - glow.width * 0.5) - rx0, int(cy - glow.height * 0.5) - ry0)
+                    sh_p = self._kara_word_patch(scratch, txt, f_w, (0, 0, 0, 130), 0.0)
+                    self._composite_clamped(patch, sh_p, int(cxw + 1 - sh_p.width * 0.5) - rx0, int(cy + 4 - sh_p.height * 0.5) - ry0)
+                    gmask = self._kara_gradient_mask(scratch, txt, f_w)
+                    grad = self._shimmer_fill(gmask, anim_t, active_alpha, tone=0.45)
+                    self._composite_clamped(patch, grad, int(cxw - grad.width * 0.5) - rx0, int(cy - grad.height * 0.5) - ry0)
                     bar_h = int(size * 0.84)
                     bar_w = max(2, int(size * 0.07))
                     bar_x = int(cxw - tw * 0.5 - gap * 0.85 - bar_w)
-                    cg_w, cg_h = max(24, bar_w * 8), bar_h + 28
-                    cg = Image.new("RGBA", (cg_w, cg_h), (0, 0, 0, 0))
-                    ImageDraw.Draw(cg).rounded_rectangle(
-                        [cg_w // 2 - max(2, bar_w // 2), 14, cg_w // 2 + max(2, bar_w // 2), cg_h - 14],
-                        radius=max(2, bar_w // 2), fill=(*_lerp_color(accent, (255, 255, 255), 0.30), 245))
-                    cg = cg.filter(ImageFilter.GaussianBlur(radius=8))
-                    img.alpha_composite(cg, (int(bar_x + bar_w * 0.5 - cg_w * 0.5), int(cy - cg_h * 0.5)))
-                    d.rounded_rectangle([bar_x, int(cy - bar_h * 0.5), bar_x + bar_w, int(cy + bar_h * 0.5)],
-                                        radius=bar_w // 2, fill=(*accent, 255))
-                else:
-                    is_previous = wi < w_idx
-                    word_col = previous_col if is_previous else upcoming_col
-                    word_alpha = int(230 - 54 * active_u) if is_previous else 224
-                    if is_previous:
-                        word_col = _lerp_color(act_col, previous_col, active_u)
-                    _paste_word(txt, f_w, (0, 0, 0, 120), cxw + 1, cy + 3, ang)
-                    _paste_word(txt, f_w, (*word_col, word_alpha), cxw, cy, ang)
+                    cg = self._kara_caret_glow(bar_w, bar_h, caret_glow_col)
+                    self._composite_clamped(patch, cg, int(bar_x + bar_w * 0.5 - cg.width * 0.5) - rx0, int(cy - cg.height * 0.5) - ry0)
+                    pd.rounded_rectangle(
+                        [bar_x - rx0, int(cy - bar_h * 0.5) - ry0, bar_x + bar_w - rx0, int(cy + bar_h * 0.5) - ry0],
+                        radius=bar_w // 2, fill=(*accent, 255)
+                    )
+                elif wi == w_idx - 1:
+                    ang = ((wi * 53) % 9 - 4) * 0.85
+                    word_col = _lerp_color(act_col, previous_col, active_u)
+                    word_alpha = int(230 - 54 * active_u)
+                    sh_p = self._kara_word_patch(scratch, txt, f_w, (0, 0, 0, 120), ang)
+                    self._composite_clamped(patch, sh_p, int(cxw + 1 - sh_p.width * 0.5) - rx0, int(cy + 3 - sh_p.height * 0.5) - ry0)
+                    wp = self._kara_word_patch(scratch, txt, f_w, (*word_col, word_alpha), ang)
+                    self._composite_clamped(patch, wp, int(cxw - wp.width * 0.5) - rx0, int(cy - wp.height * 0.5) - ry0)
                 x += tw + gap
 
-        self._kara_plate = img.copy()
-        self._kara_key = key
-        # Everything drawn over the static background sits in the lyric block (+ glow and caret).
-        pad = int(size * 1.4) + 40
-        self._kara_hint_rect = (max(0, int(W * 0.5 - maxw * 0.5) - pad), max(0, int(top) - pad),
-                                min(W, int(W * 0.5 + maxw * 0.5) + pad), min(H, int(top + line_h * len(rows)) + pad))
-        self._frame_hint = (id(img), self._kara_hint_rect, id(self._stage_bg))
+        img.paste(stage_bg, (0, 0))
+        img.paste(patch, (rx0, ry0))
+        self._kara_hint_rect = hint_rect
+        self._frame_hint = (id(img), hint_rect, id(stage_bg))
         return img
 
     # Black sheet opacity for Lyrics Cutout, and how much an upcoming (not yet sung) word is cut.
@@ -5244,7 +5614,13 @@ class SyncedLyricsOverlay:
         if style == "Bloom":
             return self._bloom().render_rgba(
                 W, H, flat_words if lyrics else [], eff_pos, anim_t, title, artist, album_art,
-                accent, sec, self.font_scale)
+                accent, sec, self.font_scale, text_color=text_col)
+
+        # Book keeps its page through intros, gaps and missing lyrics (title printed as the lyric).
+        if style == "Book":
+            return self._book().render_rgba(
+                W, H, flat_words if lyrics else [], eff_pos, anim_t, title, artist, album_art,
+                accent, sec, self.font_scale, text_color=text_col)
 
         # Creative Audio-Reactive Visualizer whenever no lyrics are being sung (instrumental tracks, intros, & interludes!)
         if not lyrics or idx < 0 or self._in_instrumental_gap(lyrics, idx, eff_pos):
@@ -5332,10 +5708,10 @@ class SyncedLyricsOverlay:
                 else:
                     self._draw_text_shadow(d, tx, ty, w_txt, f_v, col, shadow_alpha=155, canvas_img=img)
                 if iw and fe_v:
-                    patch = self._get_tinted_icon(ico, fe_v, accent, is_active=is_act)
+                    patch = self._get_tinted_icon(ico, fe_v, accent, is_active=is_act, text_rgb=text_col)
                     if patch is not None:
                         ey = int(yy - patch.height * 0.5) + (int(-4 * math.sin(anim_t * 7.0)) if is_act else 0)
-                        self._stamp_icon(img, x0, ey, ico, fe_v, accent, is_active=is_act, alpha_mul=alpha / 255.0)
+                        self._stamp_icon(img, x0, ey, ico, fe_v, accent, is_active=is_act, alpha_mul=alpha / 255.0, text_rgb=text_col)
             return _glow_under(glow_layer, img, 13)
 
         # ---- 4. BRANCHES (1:1 Verci horizontal wave + vertical pin stems & word labels) ----
@@ -5445,9 +5821,9 @@ class SyncedLyricsOverlay:
                 tot_w = (iw + 8 if iw else 0) + tw_d + 16
                 sx = (W - tot_w) // 2
                 if iw and em_f:
-                    patch = self._get_tinted_icon(cur_ico, em_f, accent, True)
+                    patch = self._get_tinted_icon(cur_ico, em_f, accent, True, text_rgb=text_col)
                     if patch is not None:
-                        self._stamp_icon(img, sx, ty + th_d // 2 - patch.height // 2, cur_ico, em_f, accent, True)
+                        self._stamp_icon(img, sx, ty + th_d // 2 - patch.height // 2, cur_ico, em_f, accent, True, text_rgb=text_col)
                     sx += iw + 8
                 glow_text = display_str
                 glow_col = (*accent, 118)
@@ -5510,12 +5886,12 @@ class SyncedLyricsOverlay:
                     spy = int(H * 0.49 + math.sin(ang) * dist * 0.65)
                     d.ellipse([spx - 3, spy - 3, spx + 3, spy + 3], fill=(255, 250, 220, int(230 * flash_k)))
 
-            word_col = _lerp_color((255, 255, 255), accent, 1.0 - flash_k * 0.75)
+            word_col = _lerp_color(text_col, accent, 1.0 - flash_k * 0.75)
             self._draw_word_with_opt_icon(
                 img, d, W * 0.5 + shake_x, H * 0.49 + shake_y, wobj["word"], f_flash, (*word_col, 255),
                 ico=ico, emoji_font=f_em, accent_rgb=accent, is_active=True,
                 shadow_a=235, glow_draw=gd, glow_col=(255, 255, 255, int(185 + 70 * flash_k)), glow_img=glow_layer,
-                shimmer_t=anim_t, shimmer_tone=0.85 * flash_k
+                shimmer_t=anim_t, shimmer_tone=0.85 * flash_k, text_rgb=text_col
             )
             if next_text:
                 self._draw_centered_with_shadow(d, int(H * 0.70), next_text[:60], f_sub, (190, 200, 215, 135), canvas_img=img)

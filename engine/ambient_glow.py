@@ -572,16 +572,17 @@ class AmbientGlowEngine:
 
         gamma = math.log(0.5) / math.log(max(0.08, min(0.92, 1.0 - balance))) if abs(balance - 0.5) > 0.03 else 1.0
 
-        lut_r = [0] * 256
-        lut_g = [0] * 256
-        lut_b = [0] * 256
         is_drop = (anim_mode == "Water Drop")
         is_prism = (anim_mode == "Neon Prism")
         use_spatial = is_drop or is_prism
-        drop_lut = [255] * 256 if use_spatial else None
-        two_pi = 2.0 * math.pi
         ahead_span = 0.052
         tail_span = 0.46 + min(0.20, bloom * 0.20)
+        two_pi = 2.0 * math.pi
+
+        lut_r = [0] * 256
+        lut_g = [0] * 256
+        lut_b = [0] * 256
+        drop_lut = [255] * 256 if use_spatial else None
 
         for i in range(256):
             ang = (i / 256.0) * two_pi
@@ -596,7 +597,6 @@ class AmbientGlowEngine:
                     u_tail = trail / tail_span
                     drop_val = ((1.0 - u_tail) ** 2.25) * ((0.5 + 0.5 * math.cos(math.pi * u_tail)) ** 0.75)
 
-                # Harmonic opposing beat ripple echo on bass kicks
                 if bloom > 0.10:
                     echo_trail = ((phase_rad + math.pi - ang) % two_pi) / two_pi
                     if echo_trail <= 0.32:
@@ -622,7 +622,6 @@ class AmbientGlowEngine:
                     mix_u = f_pos - idx_a
 
             elif is_prism:
-                # Twin 180-deg counter-balanced high-energy prismatic comet arcs
                 d1 = ((phase_rad - ang) % two_pi) / two_pi
                 d2 = ((phase_rad + math.pi - ang) % two_pi) / two_pi
                 arc1 = ((1.0 - d1 / 0.42) ** 1.75) if d1 <= 0.42 else (0.18 if d1 > 0.94 else 0.0)
@@ -675,7 +674,6 @@ class AmbientGlowEngine:
             g = ca[1] * (1.0 - mix_u) + cb[1] * mix_u
             b = ca[2] * (1.0 - mix_u) + cb[2] * mix_u
 
-            # Prevent complementary color stops from turning grey in the transition zone
             if gradient_mode != "1 Color":
                 h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
                 if 0.04 < s < 0.80:
@@ -686,7 +684,6 @@ class AmbientGlowEngine:
                 r, g, b = mr * 255.0, mg * 255.0, mb_v * 255.0
 
             if use_spatial and drop_val > 0.72:
-                # Subtle glassy crest gleam at peak without losing album hue
                 crest_k = ((drop_val - 0.72) / 0.28) * (0.20 + bloom * 0.14)
                 r = r + (255.0 - r) * crest_k
                 g = g + (255.0 - g) * crest_k
@@ -696,7 +693,6 @@ class AmbientGlowEngine:
             g *= energy_mul
             b *= energy_mul
 
-            # Preserve hue ratios on luminance overdrive instead of clipping individual channels to white
             peak_ch = max(r, g, b, 1.0)
             if peak_ch > 255.0:
                 scale = 255.0 / peak_ch
